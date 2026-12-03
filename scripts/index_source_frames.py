@@ -103,7 +103,15 @@ def load_nearest(index_path: Path, target: float) -> dict[str, Any] | None:
     return closest
 
 
-def build_index(source: Path, source_root: Path, ffprobe: str, timeout: int) -> dict[str, Any]:
+def build_index(
+    source: Path,
+    source_root: Path,
+    ffprobe: str,
+    timeout: int,
+    expected_source_sha256: str | None = None,
+    expected_source_size: int | None = None,
+    expected_source_mtime_ns: int | None = None,
+) -> dict[str, Any]:
     if source.is_symlink():
         raise ValueError("源视频不能是符号链接")
     source = source.expanduser().resolve()
@@ -115,7 +123,19 @@ def build_index(source: Path, source_root: Path, ffprobe: str, timeout: int) -> 
     except ValueError:
         raise ValueError("源视频必须位于指定源目录内") from None
 
-    source_sha = sha256_file(source)
+    source_stat = source.stat()
+    if (expected_source_size is None) != (expected_source_mtime_ns is None):
+        raise ValueError("expected source size 和 mtime_ns 必须同时提供")
+    if expected_source_size is not None and (
+        source_stat.st_size != expected_source_size
+        or source_stat.st_mtime_ns != expected_source_mtime_ns
+    ):
+        raise RuntimeError("source_changed_since_manifest")
+    if expected_source_sha256 is not None and expected_source_size is None:
+        raise ValueError("复用源 SHA256 时必须同时提供 size 和 mtime_ns")
+    source_sha = expected_source_sha256 or sha256_file(source)
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", source_sha):
+        raise ValueError("source_sha256 格式无效")
     stream_info = read_stream_info(ffprobe, source)
     time_base = Fraction(stream_info["time_base"])
     index_dir = source_root / ".short-drama-cache" / "frame-index"
@@ -127,7 +147,12 @@ def build_index(source: Path, source_root: Path, ffprobe: str, timeout: int) -> 
     if index_path.is_file() and manifest_path.is_file():
         try:
             cached = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if cached.get("source_sha256") == source_sha and cached.get("status") == "ready":
+            if (
+                cached.get("source_sha256") == source_sha
+                and cached.get("status") == "ready"
+                and cached.get("source_size", source_stat.st_size) == source_stat.st_size
+                and cached.get("source_mtime_ns", source_stat.st_mtime_ns) == source_stat.st_mtime_ns
+            ):
                 return {**cached, "index_file": str(index_path), "cache_hit": True}
         except (OSError, json.JSONDecodeError):
             pass
@@ -166,6 +191,11 @@ def build_index(source: Path, source_root: Path, ffprobe: str, timeout: int) -> 
             output_file.flush()
         if frame_count == 0:
             raise RuntimeError("no_decoded_frames")
+        current_stat = source.stat()
+        if (current_stat.st_dev, current_stat.st_ino, current_stat.st_size, current_stat.st_mtime_ns) != (
+            source_stat.st_dev, source_stat.st_ino, source_stat.st_size, source_stat.st_mtime_ns
+        ):
+            raise RuntimeError("source_changed_during_frame_index")
         temp_path.replace(index_path)
     except Exception:
         if temp_path:
@@ -176,6 +206,8 @@ def build_index(source: Path, source_root: Path, ffprobe: str, timeout: int) -> 
         "schema": 1,
         "source_video": str(source),
         "source_sha256": source_sha,
+        "source_size": source_stat.st_size,
+        "source_mtime_ns": source_stat.st_mtime_ns,
         "time_base": stream_info["time_base"],
         "r_frame_rate": stream_info["r_frame_rate"],
         "avg_frame_rate": stream_info["avg_frame_rate"],
@@ -197,17 +229,28 @@ def main() -> int:
     parser.add_argument("source", type=Path)
     parser.add_argument("--source-root", type=Path, default=None)
     parser.add_argument("--near-seconds", type=float, action="append", default=None, help="输出最接近时刻的真实 PTS；可重复指定")
-    parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument("--timeout", type=int, default=600)
+    parser.add_argument("--source-sha256", default=None, help="复用分集 manifest 已计算的源 SHA256")
+    parser.add_argument("--source-size", type=int, default=None, help="与 --source-sha256 配套的源文件大小")
+    parser.add_argument("--source-mtime-ns", type=int, default=None, help="与 --source-sha256 配套的源 mtime_ns")
     parser.add_argument("--ffprobe", default="ffprobe")
     args = parser.parse_args()
     source = args.source.expanduser()
     source_root = (args.source_root or source.parent).expanduser()
-    if args.timeout < 1:
-        parser.error("timeout必须大于0")
+    if args.timeout < 1 or args.timeout > 600:
+        parser.error("timeout必须为1—600秒；总运行截止由episode协调者控制")
     if any(not math.isfinite(value) or value < 0 for value in (args.near_seconds or [])):
         parser.error("near-seconds必须是非负有限值")
     try:
-        result = build_index(source, source_root, args.ffprobe, args.timeout)
+        result = build_index(
+            source,
+            source_root,
+            args.ffprobe,
+            args.timeout,
+            expected_source_sha256=args.source_sha256,
+            expected_source_size=args.source_size,
+            expected_source_mtime_ns=args.source_mtime_ns,
+        )
         if args.near_seconds:
             result["nearest_candidates"] = [
                 {"requested_seconds": target, "frame": load_nearest(Path(result["index_file"]), target)}

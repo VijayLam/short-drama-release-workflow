@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""短剧二次发行的 fail-closed 验收器。
+"""短剧二次发行验收器，支持全量或单集合格包的部分验收。
 
 验收以生成清单.json声明的包集合为准，不以目录前缀猜测包。
-默认严格要求：注册表有真实扫描证据、人物/场景资产有审核证据、
-脚本有8—12个镜头、前后15秒连续、引用图片真实存在，且包集合双向一致。
+两种模式都严格检查已交付包。默认模式还要求全剧角色扫描完成；--partial
+只允许交付清单标记为 partial 的已完成集数，不把部分结果判成全剧完成。
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -19,14 +21,195 @@ from PIL import Image, ImageFilter, ImageStat
 REQUIRED = ["镜头", "人物", "台词", "字幕", "BGM", "音效", "尾帧", "禁止项"]
 FORBIDDEN = ("待补", "时间待定", "自行发挥", "见 Excel", "TODO", "字幕：字幕：", "第一帧")
 TIME_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[—-]\s*(\d+(?:\.\d+)?)\s*秒")
-SHOT_HEAD_RE = re.compile(r"^###\s*镜头[^\\n]*?(\d+(?:\.\d+)?)\s*[—-]\s*(\d+(?:\.\d+)?)\s*秒", re.M)
+SHOT_HEAD_RE = re.compile(r"^###\s*镜头[^\n]*?(\d+(?:\.\d+)?)\s*[—-]\s*(\d+(?:\.\d+)?)\s*秒", re.M)
 PERSON_NAME_RE = re.compile(r"^人物_.+?_.+?_.+?_第\d+集_\d+分\d+(?:\.\d+)?秒$")
 SCENE_NAME_RE = re.compile(r"^场景_.+?_.+?_第\d+集_\d+分\d+(?:\.\d+)?秒$")
-IMAGE_REF_RE = re.compile(r"[\w\u4e00-\u9fff（）()【】\[\]、，,。._\-]+\\.(?:png|jpg|jpeg|webp)", re.I)
+IMAGE_REF_RE = re.compile(r"[\w\u4e00-\u9fff（）()【】\[\]、，,。._\-]+\.(?:png|jpg|jpeg|webp)", re.I)
+DEFAULT_SCRIPT_CONTRACT = {
+    "total_duration_seconds": 30.0,
+    "segment_boundary_seconds": 15.0,
+    "min_shots": 8,
+    "max_shots": 12,
+}
 
 
 def normalize_role(value: str) -> str:
     return str(value or "").strip().replace("-", "_")
+
+
+def parse_episode_number(value: Any) -> int | None:
+    match = re.search(r"\d+", str(value or ""))
+    return int(match.group()) if match else None
+
+
+def normalize_script_contract(manifest: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    raw = manifest.get("script_contract", {})
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        return dict(DEFAULT_SCRIPT_CONTRACT), ["script_contract必须为对象"]
+
+    issues: list[str] = []
+    contract = dict(DEFAULT_SCRIPT_CONTRACT)
+    try:
+        duration = float(raw.get("total_duration_seconds", contract["total_duration_seconds"]))
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError
+        contract["total_duration_seconds"] = duration
+    except (TypeError, ValueError):
+        issues.append("script_contract.total_duration_seconds必须为正数")
+
+    default_boundary = contract["total_duration_seconds"] / 2
+    try:
+        boundary = float(raw.get("segment_boundary_seconds", default_boundary))
+        if not math.isfinite(boundary) or not 0 < boundary < contract["total_duration_seconds"]:
+            raise ValueError
+        contract["segment_boundary_seconds"] = boundary
+    except (TypeError, ValueError):
+        issues.append("script_contract.segment_boundary_seconds必须位于总时长范围内")
+
+    for field in ("min_shots", "max_shots"):
+        value = raw.get(field, contract[field])
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            issues.append(f"script_contract.{field}必须为正整数")
+        else:
+            contract[field] = value
+    if contract["min_shots"] > contract["max_shots"]:
+        issues.append("script_contract.min_shots不能大于max_shots")
+    return contract, issues
+
+
+def _episode_value(value: Any) -> int | None:
+    if isinstance(value, dict):
+        for key in ("episode", "episode_key", "episode_number", "集数", "出现集数"):
+            if key in value:
+                parsed = parse_episode_number(value[key])
+                if parsed is not None:
+                    return parsed
+        return None
+    return parse_episode_number(value)
+
+
+def scope_registry_to_episode(
+    registry: dict[str, Any], episode_number: int
+) -> tuple[dict[str, Any], list[str]]:
+    """Build a registry view for one package so unrelated episodes cannot block it."""
+    scoped = copy.deepcopy(registry)
+    scans = registry.get("episode_scans", {})
+    scans = scans if isinstance(scans, dict) else {}
+    matching_scans = {
+        str(key): value
+        for key, value in scans.items()
+        if parse_episode_number(key) == episode_number
+    }
+    scope_issues: list[str] = []
+    if not matching_scans:
+        scope_issues.append(f"第{episode_number}集:角色注册表缺少本集扫描记录")
+
+    chars = registry.get("characters", {})
+    if isinstance(chars, list):
+        chars = {
+            str(item.get("人物名", "")): item
+            for item in chars if isinstance(item, dict) and item.get("人物名")
+        }
+    if not isinstance(chars, dict):
+        chars = {}
+
+    candidate_episodes: dict[str, set[int]] = {}
+    role_episodes: dict[str, set[int]] = {}
+    for key, record in chars.items():
+        if not isinstance(record, dict):
+            continue
+        appearances = record.get("出现集数", record.get("appearance_episodes", []))
+        if isinstance(appearances, list):
+            for appearance in appearances:
+                number = _episode_value(appearance)
+                if number is not None:
+                    role_episodes.setdefault(normalize_role(str(key)), set()).add(number)
+                    role_episodes.setdefault(normalize_role(str(record.get("人物名") or key)), set()).add(number)
+
+    relevant_roles: set[str] = set()
+    for key, scan in matching_scans.items():
+        if not isinstance(scan, dict):
+            continue
+        for field in ("script_visible_roles", "registered_roles"):
+            values = scan.get(field, [])
+            if isinstance(values, list):
+                relevant_roles.update(normalize_role(str(value)) for value in values)
+        audit = scan.get("source_person_audit")
+        if not isinstance(audit, dict):
+            continue
+        visible = audit.get("source_visible_characters", [])
+        if isinstance(visible, list):
+            relevant_roles.update(normalize_role(str(value)) for value in visible)
+        candidates = audit.get("candidates", [])
+        if isinstance(candidates, list):
+            for candidate in candidates:
+                if not isinstance(candidate, dict):
+                    continue
+                candidate_id = str(candidate.get("candidate_id") or "")
+                if candidate_id:
+                    candidate_episodes.setdefault(candidate_id, set()).add(episode_number)
+                role = candidate.get("character_id")
+                if role and candidate.get("resolution") == "character":
+                    relevant_roles.add(normalize_role(str(role)))
+        unresolved = audit.get("unresolved_candidates", [])
+        if isinstance(unresolved, list):
+            for candidate_id in unresolved:
+                candidate_episodes.setdefault(str(candidate_id), set()).add(episode_number)
+
+    for role, appearances in role_episodes.items():
+        if episode_number in appearances:
+            relevant_roles.add(role)
+    selected_chars: dict[str, Any] = {}
+    for key, record in chars.items():
+        if not isinstance(record, dict):
+            continue
+        normalized_names = {
+            normalize_role(str(key)),
+            normalize_role(str(record.get("人物名") or key)),
+        }
+        if normalized_names & relevant_roles:
+            selected = copy.deepcopy(record)
+            for field in ("出现集数", "appearance_episodes"):
+                if field in selected:
+                    selected[field] = [episode_number]
+            selected_chars[str(key)] = selected
+            if record.get("人物名"):
+                relevant_roles.add(normalize_role(str(record["人物名"])) )
+
+    def filter_rows(field: str) -> list[Any]:
+        selected: list[Any] = []
+        for item in registry.get(field, []) or []:
+            number = _episode_value(item)
+            if number is None:
+                candidate_id = ""
+                role_id = ""
+                if isinstance(item, dict):
+                    candidate_id = str(item.get("candidate_id") or item.get("候选ID") or "")
+                    role_id = normalize_role(str(item.get("character_id") or item.get("人物名") or item.get("role") or ""))
+                else:
+                    text = str(item)
+                    candidate_id = text
+                    role_id = normalize_role(text)
+                candidate_eps = candidate_episodes.get(candidate_id, set())
+                role_eps = role_episodes.get(role_id, set())
+                all_eps = candidate_eps | role_eps
+                if len(all_eps) == 1:
+                    number = next(iter(all_eps))
+                else:
+                    scope_issues.append(f"注册表{field}条目未能唯一关联集数:{item}")
+                    continue
+            if number == episode_number:
+                selected.append(item)
+        return selected
+
+    scoped["episode_scans"] = matching_scans
+    scoped["scanned_episodes"] = [episode_number] if matching_scans else []
+    scoped["characters"] = selected_chars
+    scoped["pending_new_characters"] = filter_rows("pending_new_characters")
+    scoped["unmatched_candidates"] = filter_rows("unmatched_candidates")
+    return scoped, scope_issues
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -67,7 +250,11 @@ def check_image(path: Path, cache: dict[tuple[int, int, int], list[str]]) -> lis
     return issues
 
 
-def validate_source_evidence(root: Path, manifest: dict[str, Any]) -> list[str]:
+def validate_source_evidence(
+    root: Path,
+    manifest: dict[str, Any],
+    partial: bool = False,
+) -> list[str]:
     issues: list[str] = []
     if not manifest:
         return ["缺少或无法读取生成清单.json"]
@@ -79,7 +266,20 @@ def validate_source_evidence(root: Path, manifest: dict[str, Any]) -> list[str]:
         issues.append("生成清单缺少source_manifest，无法绑定源视频指纹")
     if not manifest.get("config_fingerprint"):
         issues.append("生成清单缺少config_fingerprint")
-    if str(manifest.get("registry_gate") or "").lower() not in {"passed", "通过"}:
+    _, contract_issues = normalize_script_contract(manifest)
+    issues.extend(contract_issues)
+    scope = str(manifest.get("delivery_scope") or "full")
+    if partial:
+        if scope != "partial":
+            issues.append("部分验收必须在生成清单中标记delivery_scope=partial")
+        if str(manifest.get("delivery_status") or "") != "partial":
+            issues.append("部分验收必须标记delivery_status=partial")
+        accepted_gates = {"passed_for_scanned_episodes", "partial_pass"}
+    else:
+        if scope != "full":
+            issues.append(f"全量验收不能接受部分交付清单:{scope}")
+        accepted_gates = {"passed", "通过"}
+    if str(manifest.get("registry_gate") or "").lower() not in accepted_gates:
         issues.append(f"人物注册表交付门禁未通过:{manifest.get('registry_gate')}")
     packages = manifest.get("packages")
     if not isinstance(packages, list) or not packages:
@@ -95,6 +295,8 @@ def validate_source_evidence(root: Path, manifest: dict[str, Any]) -> list[str]:
         package_names.append(name)
         if not item.get("episode") or not item.get("variant"):
             issues.append(f"package缺少episode或variant:{name}")
+        elif str(item.get("variant")) not in {"矛盾款", "爆款款"}:
+            issues.append(f"package类型只允许矛盾款或爆款款:{name}:{item.get('variant')}")
         if not item.get("artifact_id"):
             issues.append(f"package缺少artifact_id:{name}")
     if len(package_names) != len(set(package_names)):
@@ -102,11 +304,16 @@ def validate_source_evidence(root: Path, manifest: dict[str, Any]) -> list[str]:
     return issues
 
 
-def validate_registry(root: Path, source_count: int | None) -> list[str]:
+def validate_registry(
+    root: Path,
+    source_count: int | None,
+    source_root: Path | None = None,
+    registry_data: dict[str, Any] | None = None,
+) -> list[str]:
     path = root / "人物角色注册表.json"
-    if not path.exists():
+    if registry_data is None and not path.exists():
         return ["缺少人物角色注册表.json"]
-    data = read_json(path)
+    data = registry_data if registry_data is not None else read_json(path)
     if not data:
         return ["人物角色注册表.json无法读取或为空"]
     issues: list[str] = []
@@ -115,6 +322,8 @@ def validate_registry(root: Path, source_count: int | None) -> list[str]:
         chars = {str(item.get("人物名", "")): item for item in chars if isinstance(item, dict)}
     if not isinstance(chars, dict):
         return ["人物角色注册表缺少characters对象"]
+    source_root = (source_root or root.parent).expanduser().resolve()
+    roles = {normalize_role(name): record for name, record in chars.items() if isinstance(record, dict)}
     required_evidence = ("run_id", "source_manifest_sha256", "episode_scans", "scanned_episodes")
     for key in required_evidence:
         if not data.get(key):
@@ -138,11 +347,97 @@ def validate_registry(root: Path, source_count: int | None) -> list[str]:
     if not isinstance(scans, dict):
         issues.append("episode_scans不是对象")
     else:
+        visible_by_episode: dict[int, set[str]] = {}
         for episode, scan in scans.items():
             if not isinstance(scan, dict) or scan.get("status") in {"failed", "blocked"}:
                 issues.append(f"{episode}:逐集扫描未成功")
             if isinstance(scan, dict) and (scan.get("未登记人物") or scan.get("待核验人物")):
                 issues.append(f"{episode}:仍有未登记或待核验人物")
+            if not isinstance(scan, dict):
+                continue
+            try:
+                episode_number = int(str(episode).lstrip("eE"))
+            except ValueError:
+                issues.append(f"{episode}:集数编号无效")
+                continue
+            audit = scan.get("source_person_audit")
+            if not isinstance(audit, dict) or audit.get("status") != "complete":
+                issues.append(f"{episode}:缺少独立原片人物出镜审核")
+                continue
+            expected_scenes = audit.get("expected_scene_ids")
+            reviewed_scenes = audit.get("reviewed_scene_ids")
+            if not isinstance(expected_scenes, list) or not expected_scenes:
+                issues.append(f"{episode}:原片人物审核缺少场景清单")
+                continue
+            if not isinstance(reviewed_scenes, list):
+                issues.append(f"{episode}:缺少本集场景覆盖清单")
+                continue
+            expected_ids = {str(value) for value in expected_scenes}
+            reviewed_ids = {str(value) for value in reviewed_scenes}
+            if len(expected_ids) != len(expected_scenes) or len(reviewed_ids) != len(reviewed_scenes):
+                issues.append(f"{episode}:场景覆盖清单含重复ID")
+            if expected_ids != reviewed_ids:
+                issues.append(f"{episode}:本集场景覆盖不完整:缺少={sorted(expected_ids-reviewed_ids)} 多出={sorted(reviewed_ids-expected_ids)}")
+            evidence = Path(str(audit.get("coverage_contact_sheet") or ""))
+            if evidence.is_absolute() or ".." in evidence.parts or not evidence.parts:
+                issues.append(f"{episode}:本集人物覆盖联系表路径无效")
+            else:
+                evidence_path = (source_root / evidence).resolve()
+                try:
+                    evidence_path.relative_to(source_root)
+                except ValueError:
+                    issues.append(f"{episode}:本集人物覆盖联系表越出源目录")
+                else:
+                    if evidence_path.is_symlink() or not evidence_path.is_file():
+                        issues.append(f"{episode}:本集人物覆盖联系表不存在")
+                    else:
+                        try:
+                            with Image.open(evidence_path) as evidence_image:
+                                evidence_image.verify()
+                        except Exception:
+                            issues.append(f"{episode}:本集人物覆盖联系表图片无法读取")
+            if not audit.get("reviewer") or not audit.get("reviewed_at"):
+                issues.append(f"{episode}:原片人物出镜清点缺少审核人或时间")
+            declared_visible = audit.get("source_visible_characters")
+            if not isinstance(declared_visible, list):
+                issues.append(f"{episode}:缺少原片出镜人物集合")
+                declared_visible = []
+            declared_ids = {normalize_role(str(value)) for value in declared_visible}
+            if len(declared_ids) != len(declared_visible):
+                issues.append(f"{episode}:原片出镜人物集合含重复角色")
+            unresolved = audit.get("unresolved_candidates", [])
+            if not isinstance(unresolved, list):
+                issues.append(f"{episode}:unresolved_candidates必须是列表")
+                unresolved = []
+            if unresolved:
+                issues.append(f"{episode}:仍有{len(unresolved)}个人物身份待确认")
+            visible_by_episode[episode_number] = declared_ids
+            for role in declared_ids:
+                record = roles.get(role)
+                if record is None:
+                    issues.append(f"{episode}:原片出镜人物未登记到角色表:{role}")
+                    continue
+                role_name = str(record.get("人物名") or role)
+                status = str(record.get("状态") or record.get("status") or "")
+                appearances = record.get("出现集数", record.get("appearance_episodes", []))
+                if not isinstance(appearances, list) or episode_number not in {int(x) for x in appearances if str(x).isdigit()}:
+                    issues.append(f"{episode}/{role_name}:出镜人物未登记到该角色出现集数")
+                assets = record.get("资产文件", record.get("assets", []))
+                if status != "已确认" or not isinstance(assets, list) or not assets:
+                    issues.append(f"{episode}/{role_name}:原片出镜人物缺少已确认人物图")
+        for role, record in roles.items():
+            appearances = record.get("出现集数", record.get("appearance_episodes", []))
+            if not isinstance(appearances, list):
+                issues.append(f"角色{role}:出现集数必须是列表")
+                continue
+            for value in appearances:
+                try:
+                    episode_number = int(value)
+                except (TypeError, ValueError):
+                    issues.append(f"角色{role}:出现集数编号无效:{value}")
+                    continue
+                if episode_number in visible_by_episode and role not in visible_by_episode[episode_number]:
+                    issues.append(f"角色{role}:注册的第{episode_number}集出镜记录未出现在原片人物清单")
     for key, record in chars.items():
         if not isinstance(record, dict):
             issues.append(f"角色{key}:注册记录不是对象")
@@ -162,12 +457,172 @@ def validate_registry(root: Path, source_count: int | None) -> list[str]:
     return issues
 
 
+def validate_character_library(
+    root: Path,
+    registry: dict[str, Any],
+    image_cache: dict[tuple[int, int, int], list[str]],
+    check_unreferenced: bool = True,
+) -> list[str]:
+    issues: list[str] = []
+    chars = registry.get("characters", {})
+    if isinstance(chars, list):
+        chars = {str(item.get("人物名", "")): item for item in chars if isinstance(item, dict)}
+    scans = registry.get("episode_scans", {})
+    visible_roles = {
+        normalize_role(str(role))
+        for scan in scans.values() if isinstance(scan, dict)
+        for role in ((scan.get("source_person_audit") or {}).get("source_visible_characters", []) if isinstance(scan.get("source_person_audit"), dict) else [])
+    }
+    if not visible_roles:
+        return issues
+    library = root / "00_人物素材库"
+    if not library.is_dir():
+        return ["原片出镜人物缺少00_人物素材库"]
+    role_records = {normalize_role(str(k)): v for k, v in chars.items()} if isinstance(chars, dict) else {}
+    referenced_files: set[str] = set()
+    for role in sorted(visible_roles):
+        record = role_records.get(role)
+        if not isinstance(record, dict):
+            issues.append(f"角色{role}:原片出镜但角色表记录缺失")
+            continue
+        name = str(record.get("人物名") or role)
+        assets = record.get("资产文件", record.get("assets", []))
+        if not isinstance(assets, list) or not 1 <= len(assets) <= 5:
+            issues.append(f"角色{name}:人物素材库图片数量必须为1—5张")
+            continue
+        valid_asset_names = [asset for asset in assets if isinstance(asset, str)]
+        if len(valid_asset_names) != len(assets):
+            issues.append(f"角色{name}:人物素材清单含无效文件名")
+        if len(set(valid_asset_names)) != len(valid_asset_names):
+            issues.append(f"角色{name}:人物素材清单含重复图片")
+        try:
+            if int(record.get("资产数量", len(assets)) or 0) != len(assets):
+                issues.append(f"角色{name}:资产数量与资产文件清单不一致")
+        except (TypeError, ValueError):
+            issues.append(f"角色{name}:资产数量无效")
+        review_rows = record.get("资产审核记录", [])
+        reviews = {
+            str(row.get("文件")): row
+            for row in review_rows if isinstance(row, dict) and row.get("文件")
+        } if isinstance(review_rows, list) else {}
+        for filename in assets:
+            if not isinstance(filename, str) or Path(filename).name != filename:
+                issues.append(f"角色{name}:人物图片文件名无效")
+                continue
+            image_path = library / filename
+            if not image_path.is_file():
+                issues.append(f"角色{name}:素材库缺少图片:{filename}")
+                continue
+            if not PERSON_NAME_RE.match(image_path.stem) or name not in image_path.name:
+                issues.append(f"角色{name}:{filename}人物文件名或身份绑定错误")
+            review = reviews.get(filename)
+            if not isinstance(review, dict) or any(
+                review.get(field) != "通过" for field in ("单人", "无可见文字", "清晰度", "身份一致性")
+            ):
+                issues.append(f"角色{name}:{filename}缺少单人/无文字/清晰度/身份审核通过证据")
+            if not (review or {}).get("来源集数") or not (review or {}).get("时间码"):
+                issues.append(f"角色{name}:{filename}缺少来源集数或时间码")
+            issues.extend(f"{filename}:{issue}" for issue in check_image(image_path, image_cache))
+            referenced_files.add(filename)
+        coverage = record.get("视觉覆盖")
+        if coverage is None:
+            continue
+        if not isinstance(coverage, dict):
+            issues.append(f"角色{name}:人物视觉覆盖必须为对象")
+            continue
+        core_slots = ("正脸表情", "全身或大半身", "动作或表情")
+        core_files: list[str] = []
+        for slot in core_slots:
+            filename = coverage.get(slot)
+            if filename is None:
+                continue
+            if filename not in assets:
+                issues.append(f"角色{name}:视觉覆盖项{slot}未绑定已验收图片")
+            elif isinstance(filename, str):
+                core_files.append(filename)
+        if len(core_files) > 1 and len(set(core_files)) != len(core_files):
+            issues.append(f"角色{name}:不同视觉覆盖项不能重复绑定同一截图")
+        core_hashes = {
+            hashlib.sha256((library / filename).read_bytes()).hexdigest()
+            for filename in core_files
+            if (library / filename).is_file()
+        }
+        if len(core_hashes) != len(core_files):
+            issues.append(f"角色{name}:不同视觉覆盖项不能引用内容重复的图片")
+        variants = coverage.get("不同服装场景", [])
+        if not isinstance(variants, list) or any(filename not in assets for filename in variants):
+            issues.append(f"角色{name}:不同服装/场景覆盖项引用错误")
+        elif any(filename in core_files for filename in variants):
+            issues.append(f"角色{name}:不同服装/场景参考必须是独立截图")
+        elif any(
+            (library / filename).is_file()
+            and hashlib.sha256((library / filename).read_bytes()).hexdigest() in core_hashes
+            for filename in variants
+        ):
+            issues.append(f"角色{name}:不同服装/场景参考不能与基础覆盖图片重复")
+    if check_unreferenced:
+        actual_files = {
+            path.name for path in library.iterdir()
+            if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+        }
+        for filename in sorted(actual_files - referenced_files):
+            issues.append(f"人物素材库图片未绑定角色或审核记录:{filename}")
+    return issues
+
+
 def package_entries(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {
         str(item["package"]): item
         for item in manifest.get("packages", [])
         if isinstance(item, dict) and item.get("package")
     }
+
+
+def validate_package_image_audit(
+    expected: dict[str, Any] | None,
+    person_files: list[Path],
+    scene_files: list[Path],
+) -> list[str]:
+    """Require a text-free visual audit for every delivered image."""
+    if expected is None:
+        return []
+    audit = expected.get("image_audit")
+    if not isinstance(audit, dict):
+        return ["生成清单缺少人物图/场景图无文字审核记录"]
+
+    issues: list[str] = []
+    for key, actual_files, label in (
+        ("person_images", person_files, "人物图"),
+        ("scene_images", scene_files, "场景图"),
+    ):
+        rows = audit.get(key)
+        if not isinstance(rows, list):
+            issues.append(f"生成清单缺少{label}审核列表")
+            continue
+        by_name = {
+            str(row.get("file") or ""): row
+            for row in rows if isinstance(row, dict) and row.get("file")
+        }
+        actual_names = {path.name for path in actual_files}
+        audited_names = {Path(name).name for name in by_name}
+        if len(by_name) != len(rows) or actual_names != audited_names:
+            issues.append(f"生成清单{label}审核记录与实际图片不一致")
+        for name, row in by_name.items():
+            if row.get("ocr_status") != "complete" or not isinstance(row.get("ocr_text"), list):
+                issues.append(f"{Path(name).name}:{label}缺少完整 OCR 文字检查证据")
+            elif row.get("ocr_text"):
+                issues.append(f"{Path(name).name}:{label}OCR 检出可见文字")
+            if not str(row.get("ocr_engine") or "").strip():
+                issues.append(f"{Path(name).name}:{label}缺少 OCR 引擎信息")
+            if row.get("manual_review") != "pass":
+                issues.append(f"{Path(name).name}:{label}缺少原尺寸人工复核通过记录")
+            if row.get("text_free") is not True or row.get("burned_subtitle") is True:
+                issues.append(f"{Path(name).name}:{label}没有通过无可见文字检查")
+            if row.get("clarity") not in {"pass", "通过"}:
+                issues.append(f"{Path(name).name}:{label}没有通过清晰度检查")
+            if key == "person_images" and row.get("single_person") is not True:
+                issues.append(f"{Path(name).name}:人物图没有通过单人检查")
+    return issues
 
 
 def validate_script_diversity(root: Path, expected: dict[str, dict[str, Any]]) -> list[str]:
@@ -183,14 +638,14 @@ def validate_script_diversity(root: Path, expected: dict[str, dict[str, Any]]) -
         episode = str(item.get("episode") or "")
         by_episode.setdefault(episode, []).append((package_name, digest))
     for episode, rows in by_episode.items():
+        if len(rows) > 1:
+            issues.append(f"第{episode}集发行包数量超过1")
         seen: dict[str, list[str]] = {}
         for package_name, digest in rows:
             seen.setdefault(digest, []).append(package_name)
         if any(len(names) > 1 for names in seen.values()):
             duplicates = [names for names in seen.values() if len(names) > 1]
-            issues.append(f"第{episode}集五种版本脚本存在重复内容哈希:{duplicates}")
-        if len(rows) == 5 and len(seen) != 5:
-            issues.append(f"第{episode}集五种版本未形成五个不同脚本内容")
+            issues.append(f"第{episode}集多个脚本存在重复内容哈希:{duplicates}")
     all_hashes: dict[str, list[str]] = {}
     for rows in by_episode.values():
         for package_name, digest in rows:
@@ -207,8 +662,10 @@ def validate_package(
     registry_roles: set[str],
     registry_status: dict[str, str],
     image_cache: dict[tuple[int, int, int], list[str]],
+    contract: dict[str, Any] | None = None,
 ) -> list[str]:
     issues: list[str] = []
+    contract = contract or dict(DEFAULT_SCRIPT_CONTRACT)
     people = pkg / "01_人物图片"
     scenes = pkg / "02_场景图片"
     scripts = pkg / "03_脚本"
@@ -242,13 +699,14 @@ def validate_package(
         if any(token in p.stem for token in ("人物", "角色", "脸", "眼", "泪", "表情", "说话", "原片空间与道具")):
             issues.append(f"{p.name}:疑似人物近景或泛化场景名")
         issues.extend(f"{p.name}:{x}" for x in check_image(p, image_cache))
+    issues.extend(validate_package_image_audit(expected, person_files, scene_files))
     scripts_files = sorted(scripts.glob("*.md"))
     if len(scripts_files) != 1:
         issues.append(f"脚本文件数量必须为1:{len(scripts_files)}")
     for script in scripts_files:
         text = script.read_text(encoding="utf-8", errors="replace")
-        if not scene_files and "无合格场景图" not in text:
-            issues.append(f"{script.name}:场景为空但未说明原因")
+        if not scene_files:
+            issues.append(f"{script.name}:缺少必需的无文字场景图")
         for token in REQUIRED:
             if token not in text:
                 issues.append(f"{script.name}:缺少{token}")
@@ -265,20 +723,24 @@ def validate_package(
             x for x in re.split(r"(?=^###\s*镜头)", text, flags=re.M)
             if x.lstrip().startswith("###") and "镜头" in x[:40]
         ]
-        if not 8 <= len(shot_blocks) <= 12:
-            issues.append(f"{script.name}:镜头数必须为8—12，实际{len(shot_blocks)}")
+        if not contract["min_shots"] <= len(shot_blocks) <= contract["max_shots"]:
+            issues.append(
+                f"{script.name}:镜头数必须为{contract['min_shots']}—{contract['max_shots']}，实际{len(shot_blocks)}"
+            )
         shot_times = [(float(a), float(b)) for a, b in SHOT_HEAD_RE.findall(text)]
         if len(shot_times) != len(shot_blocks):
             issues.append(f"{script.name}:每个镜头必须有明确起止时间")
-        if not shot_times or shot_times[0][0] != 0.0 or shot_times[-1][1] != 30.0:
-            issues.append(f"{script.name}:镜头时间轴必须覆盖0.0—30.0秒")
+        duration = float(contract["total_duration_seconds"])
+        boundary = float(contract["segment_boundary_seconds"])
+        if not shot_times or shot_times[0][0] != 0.0 or abs(shot_times[-1][1] - duration) > 1e-6:
+            issues.append(f"{script.name}:镜头时间轴必须覆盖0.0—{duration:g}秒")
         for prev, curr in zip(shot_times, shot_times[1:]):
             if abs(prev[1] - curr[0]) > 1e-6:
                 issues.append(f"{script.name}:镜头时间轴有空档或重叠:{prev[1]}->{curr[0]}")
-        if not any(abs(a - 15.0) < 1e-6 or abs(b - 15.0) < 1e-6 for a, b in shot_times):
-            issues.append(f"{script.name}:缺少15.0秒前后承接点")
+        if not any(abs(a - boundary) < 1e-6 or abs(b - boundary) < 1e-6 for a, b in shot_times):
+            issues.append(f"{script.name}:缺少{boundary:g}秒前后承接点")
         if "第一段尾帧" not in text or "第二段" not in text or "从上一段尾帧" not in text:
-            issues.append(f"{script.name}:缺少前后15秒连续承接证据")
+            issues.append(f"{script.name}:缺少前后{boundary:g}秒连续承接证据")
         if len(re.findall(r"权力变化|立场变化", text)) < 3:
             issues.append(f"{script.name}:权力/立场变化少于3次")
         if len(re.findall(r"转折", text)) < 2:
@@ -309,20 +771,37 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="严格验收短剧二次发行包")
     parser.add_argument("root", type=Path)
     parser.add_argument("--manifest", type=Path, default=None)
+    parser.add_argument("--partial", action="store_true", help="只验收生成清单中明确标记为 partial 的已完成集数")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     root = args.root.expanduser().resolve()
     manifest_path = (args.manifest or root / "生成清单.json").expanduser().resolve()
     manifest = read_json(manifest_path)
-    root_issues = validate_source_evidence(root, manifest)
-    source_count = manifest.get("source_count") if manifest else None
-    root_issues.extend(validate_registry(root, source_count))
+    root_issues = validate_source_evidence(root, manifest, partial=args.partial)
+    contract, contract_issues = normalize_script_contract(manifest)
+    root_issues.extend(contract_issues)
+    source_count = None if args.partial else manifest.get("source_count") if manifest else None
+    source_manifest = manifest.get("source_manifest", {}) if manifest else {}
+    source_root_value = source_manifest.get("source_root") if isinstance(source_manifest, dict) else None
+    source_root = Path(str(source_root_value)).expanduser().resolve() if source_root_value else root.parent
+    if manifest and not source_root_value:
+        root_issues.append("source_manifest缺少source_root，无法核验原片人物审核证据")
+    registry = read_json(root / "人物角色注册表.json")
+    if not args.partial:
+        root_issues.extend(validate_registry(root, source_count, source_root))
+    image_cache: dict[tuple[int, int, int], list[str]] = {}
+    if not args.partial:
+        root_issues.extend(validate_character_library(root, registry, image_cache))
     expected = package_entries(manifest)
     actual_dirs = {
         p.name: p for p in root.iterdir()
         if p.is_dir() and not p.name.startswith(".") and p.name not in {"__pycache__"}
     } if root.is_dir() else {}
-    actual_packages = {name: path for name, path in actual_dirs.items() if re.match(r"^\d{2}_", name)}
+    actual_packages = {
+        name: path
+        for name, path in actual_dirs.items()
+        if re.match(r"^\d{2}_", name) and name in expected
+    }
     expected_names = set(expected)
     actual_names = set(actual_packages)
     for name in sorted(expected_names - actual_names):
@@ -331,7 +810,6 @@ def main() -> int:
         root_issues.append(f"存在清单未声明的发行包:{name}")
     if manifest.get("package_count") is not None and int(manifest["package_count"]) != len(expected_names):
         root_issues.append("package_count与packages集合数量不一致")
-    registry = read_json(root / "人物角色注册表.json")
     chars = registry.get("characters", {}) if isinstance(registry, dict) else {}
     if isinstance(chars, list):
         chars = {str(x.get("人物名", "")): x for x in chars if isinstance(x, dict)}
@@ -344,24 +822,77 @@ def main() -> int:
                 registry_status[normalize_role(key)] = status
                 if value.get("人物名"):
                     registry_status[normalize_role(value["人物名"])] = status
-    image_cache: dict[tuple[int, int, int], list[str]] = {}
     issues: dict[str, list[str]] = {}
     for name in sorted(expected_names & actual_names):
-        issues[name] = validate_package(actual_packages[name], expected.get(name), registry_roles, registry_status, image_cache)
-    root_issues.extend(validate_script_diversity(root, expected))
+        item = expected.get(name)
+        package_issues: list[str] = []
+        if args.partial:
+            episode_number = parse_episode_number(item.get("episode") if item else None)
+            if episode_number is None:
+                package_issues.append(f"{name}:部分验收清单缺少可识别集数")
+            else:
+                scoped_registry, scope_issues = scope_registry_to_episode(registry, episode_number)
+                package_issues.extend(scope_issues)
+                package_issues.extend(
+                    validate_registry(
+                        root,
+                        None,
+                        source_root,
+                        registry_data=scoped_registry,
+                    )
+                )
+                package_issues.extend(
+                    validate_character_library(
+                        root,
+                        scoped_registry,
+                        image_cache,
+                        check_unreferenced=False,
+                    )
+                )
+        package_issues.extend(
+            validate_package(
+                actual_packages[name], item, registry_roles, registry_status, image_cache, contract
+            )
+        )
+        issues[name] = package_issues
+
+    if args.partial:
+        packages_by_episode: dict[int, dict[str, dict[str, Any]]] = {}
+        for name, item in expected.items():
+            episode_number = parse_episode_number(item.get("episode"))
+            if episode_number is not None:
+                packages_by_episode.setdefault(episode_number, {})[name] = item
+        for episode_packages in packages_by_episode.values():
+            diversity_issues = validate_script_diversity(root, episode_packages)
+            if diversity_issues:
+                for name in episode_packages:
+                    if name in issues:
+                        issues[name].extend(diversity_issues)
+    else:
+        root_issues.extend(validate_script_diversity(root, expected))
+
+    passed_packages = sorted(name for name, package_issues in issues.items() if not package_issues)
+    blocked_packages = sorted(name for name, package_issues in issues.items() if package_issues)
+    if args.partial:
+        status = "partial_passed" if passed_packages and not root_issues else "blocked"
+    else:
+        status = "passed" if not root_issues and not blocked_packages else "blocked"
     result = {
         "root": str(root),
         "manifest": str(manifest_path),
+        "delivery_scope": "partial" if args.partial else "full",
         "package_count": len(actual_packages),
         "expected_package_count": len(expected_names),
         "unique_image_checks": len(image_cache),
+        "passed_packages": passed_packages,
+        "blocked_packages": blocked_packages,
         "root_issues": root_issues,
         "issues": issues,
         "issue_count": len(root_issues) + sum(len(v) for v in issues.values()),
-        "status": "passed" if not root_issues and not any(issues.values()) else "blocked",
+        "status": status,
     }
     print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else f"packages={result['package_count']} issues={result['issue_count']} status={result['status']}")
-    return 0 if result["status"] == "passed" else 2
+    return 0 if result["status"] in {"passed", "partial_passed"} else 2
 
 
 if __name__ == "__main__":

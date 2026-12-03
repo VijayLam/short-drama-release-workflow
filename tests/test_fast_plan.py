@@ -81,6 +81,30 @@ class FastPlanTests(unittest.TestCase):
             self.assertEqual(plan["mode"], "incremental")
             self.assertEqual(plan["changed_episodes"], ["e002"])
             self.assertTrue(plan["model_calls_allowed"])
+            self.assertNotIn("asr", plan["stages"])
+
+    def test_full_plan_skips_optional_asr_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.write_state(root, {"e001": "a"}, output_status="stale")
+            plan = build_plan(root, root / ".short-drama-cache", root / "二次创作发行", DEFAULTS)
+            self.assertEqual(plan["mode"], "full")
+            self.assertNotIn("asr", plan["stages"])
+            self.assertFalse(plan["asr_requested"])
+
+    def test_asr_is_added_only_when_explicitly_requested(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.write_state(root, {"e001": "a"}, output_status="stale")
+            plan = build_plan(
+                root,
+                root / ".short-drama-cache",
+                root / "二次创作发行",
+                DEFAULTS,
+                include_asr=True,
+            )
+            self.assertEqual(plan["stages"][0], "asr")
+            self.assertTrue(plan["asr_requested"])
 
     def test_missing_delivery_fingerprint_requires_verify(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -100,11 +124,11 @@ class FastPlanTests(unittest.TestCase):
     def test_delivery_fingerprint_ignores_macos_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "release"
-            package = root / "01_引流款_第01集" / "03_脚本"
+            package = root / "01_矛盾款_第01集" / "03_脚本"
             package.mkdir(parents=True)
             (package / "Seedance_一键复制.md").write_text("script", encoding="utf-8")
             first = compute(root)["fingerprint"]
-            (root / "01_引流款_第01集" / ".DS_Store").write_bytes(b"finder noise")
+            (root / "01_矛盾款_第01集" / ".DS_Store").write_bytes(b"finder noise")
             second = compute(root)["fingerprint"]
             self.assertEqual(first, second)
 

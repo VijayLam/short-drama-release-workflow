@@ -16,9 +16,9 @@ from typing import Any
 from path_guard import OutputPathError, resolve_output_path
 
 DEFAULTS = {
-    "skill_version": "2026.11-production-control-v5-pts-frame-extraction",
-    "image_rule_version": "2026.11-image-selection-v3-pts-exact",
-    "script_template_version": "2026.11-seedance-prompt-v1-platform-boundary",
+    "skill_version": "2026.12-fast-selected-frame-extract-v9",
+    "image_rule_version": "2026.12-one-pick-final-audit-v6",
+    "script_template_version": "2026.11-seedance-prompt-v2-manifest-timing-contract",
     "analysis_model_version": "vision-caption-ocr-v1-optional-ollama-asr",
 }
 
@@ -49,6 +49,7 @@ def build_plan(
     cache: Path,
     output: Path,
     versions: dict[str, str],
+    include_asr: bool = False,
 ) -> dict[str, Any]:
     started = time.perf_counter()
     cache_manifest = read_json(cache / "manifest.json")
@@ -109,6 +110,10 @@ def build_plan(
         mode = "noop"
         stages = ["fast_verify"]
         reason = "all_fingerprints_match"
+    if mode in {"full", "incremental"}:
+        stages = [stage for stage in stages if stage != "asr"]
+        if include_asr:
+            stages.insert(0, "asr")
     return {
         "schema": 1,
         "source": str(source),
@@ -117,6 +122,7 @@ def build_plan(
         "reason": reason,
         "changed_episodes": changed,
         "stages": stages,
+        "asr_requested": include_asr,
         "versions": versions,
         "config_fingerprint": config_fingerprint(versions),
         "cache_episodes": len(current_hashes),
@@ -135,6 +141,7 @@ def main() -> int:
     parser.add_argument("--image-rule-version", default=DEFAULTS["image_rule_version"])
     parser.add_argument("--script-template-version", default=DEFAULTS["script_template_version"])
     parser.add_argument("--analysis-model-version", default=DEFAULTS["analysis_model_version"])
+    parser.add_argument("--include-asr", action="store_true", help="仅在确需核对白词时把可选 ASR 加入本次计划")
     args = parser.parse_args()
     source = args.source.expanduser().resolve()
     cache = (args.cache or source / ".short-drama-cache").expanduser().resolve()
@@ -149,7 +156,7 @@ def main() -> int:
         "script_template_version": args.script_template_version,
         "analysis_model_version": args.analysis_model_version,
     }
-    plan = build_plan(source, cache, output, versions)
+    plan = build_plan(source, cache, output, versions, include_asr=args.include_asr)
     print(json.dumps(plan, ensure_ascii=False, indent=2))
     return 0 if plan["mode"] != "blocked" else 2
 
