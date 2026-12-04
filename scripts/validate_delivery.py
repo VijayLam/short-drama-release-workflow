@@ -522,12 +522,15 @@ def validate_character_library(
                 issues.append(f"角色{name}:{filename}缺少单人/无文字/清晰度/身份审核通过证据")
             if isinstance(review, dict):
                 ocr_status = review.get("OCR状态", review.get("ocr_status"))
+                ocr_engine = review.get("OCR引擎", review.get("ocr_engine"))
                 ocr_text = review.get("OCR结果", review.get("ocr_text"))
                 ocr_languages = review.get("OCR语言", review.get("ocr_languages"))
                 if ocr_status != "complete" or not isinstance(ocr_text, list):
                     issues.append(f"角色{name}:{filename}缺少完整OCR结果")
                 elif ocr_text:
                     issues.append(f"角色{name}:{filename}OCR发现可见文字")
+                if not isinstance(ocr_engine, str) or not ocr_engine.strip():
+                    issues.append(f"角色{name}:{filename}缺少OCR引擎信息")
                 if not isinstance(ocr_languages, list) or not any(
                     language in {"zh-Hans", "zh-Hant", "chi_sim", "chi_tra"}
                     for language in ocr_languages

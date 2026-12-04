@@ -215,6 +215,11 @@ class CharacterCoverageTests(unittest.TestCase):
         issues = validate_character_library(self.output, self.registry, {})
         self.assertTrue(any("缺少中文OCR语言证据" in issue for issue in issues))
 
+    def test_character_asset_without_ocr_engine_evidence_blocks_delivery(self) -> None:
+        self.registry["characters"]["林梅"]["资产审核记录"][0]["OCR引擎"] = ""
+        issues = validate_character_library(self.output, self.registry, {})
+        self.assertTrue(any("缺少OCR引擎信息" in issue for issue in issues))
+
 
 if __name__ == "__main__":
     unittest.main()
