@@ -85,6 +85,10 @@ class CharacterCoverageTests(unittest.TestCase):
                     "文件": name,
                     "单人": "通过",
                     "无可见文字": "通过",
+                    "OCR状态": "complete",
+                    "OCR引擎": "test-ocr",
+                    "OCR语言": ["zh-Hans", "en-US"],
+                    "OCR结果": [],
                     "清晰度": "通过",
                     "身份一致性": "通过",
                     "来源集数": 1,
@@ -205,6 +209,11 @@ class CharacterCoverageTests(unittest.TestCase):
         self.registry["characters"]["林梅"]["资产审核记录"][0]["无可见文字"] = "未通过"
         issues = validate_character_library(self.output, self.registry, {})
         self.assertTrue(any("无文字" in issue for issue in issues))
+
+    def test_character_asset_without_chinese_ocr_evidence_blocks_delivery(self) -> None:
+        self.registry["characters"]["林梅"]["资产审核记录"][0]["OCR语言"] = ["en-US"]
+        issues = validate_character_library(self.output, self.registry, {})
+        self.assertTrue(any("缺少中文OCR语言证据" in issue for issue in issues))
 
 
 if __name__ == "__main__":

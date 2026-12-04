@@ -39,7 +39,7 @@
 
 全剧完成时，`00_人物素材库/` 必须覆盖每个来源角色；每个新角色先取 1 张无可见文字的清晰单人图，只有不同服装/场景或脚本动作确有需要时才增补，最多 5 张。已核验且服装相同的角色图跨集复用，不重复截图。无法找到合格图片时只阻塞使用该角色的单集，并记录集数、时间码和原因；不得以多人图或其他角色图片代替。
 
-每个角色条目必须有逐图 `资产审核记录`，字段包括 `文件`、`单人`、`无可见文字`、`清晰度`、`身份一致性`、`来源集数`、`时间码`。视觉覆盖项按实际素材填写，不强制每人凑齐三种不同图片。
+每个角色条目必须有逐图 `资产审核记录`，字段包括 `文件`、`单人`、`无可见文字`、`OCR状态`、`OCR引擎`、`OCR语言`、`OCR结果`、`清晰度`、`身份一致性`、`来源集数`、`时间码`。OCR语言至少包含一种中文识别语言；OCR结果为空仍需人工原尺寸检查。视觉覆盖项按实际素材填写，不强制每人凑齐三种不同图片。
 
 ## 图片质量合同
 
@@ -118,7 +118,7 @@
 
 ## 生产级交付证据（schema 2）
 
-`生成清单.json` 必须包含 `schema: 2`、`run_id`、`source_manifest`、`config_fingerprint`、`script_contract`、`delivery_scope`、`delivery_status`、`registry_gate` 和 `packages`。`script_contract` 默认 `{ "total_duration_seconds": 30, "segment_boundary_seconds": 15, "min_shots": 8, "max_shots": 12 }`；用户指定不同时，以清单值验收。全量模式使用 `delivery_scope=full`、`delivery_status=complete`、`registry_gate=passed`。部分模式使用 `delivery_scope=partial`、`delivery_status=partial`；所有已扫描集都通过时可用 `passed_for_scanned_episodes`，存在被阻塞集但仍有通过包时用 `partial_pass`。`packages` 仅列本次 stage 中的候选包；每项必须含 `image_audit.person_images` 与 `image_audit.scene_images`，逐图记录文件名、`ocr_status: complete`、`ocr_text: []`、`text_free: true`、清晰度；人物图另记 `single_person: true`。OCR 结果非空或目视复核发现文字时不得标记 `text_free: true`。发布只复制 `passed_packages`。
+`生成清单.json` 必须包含 `schema: 2`、`run_id`、`source_manifest`、`config_fingerprint`、`script_contract`、`delivery_scope`、`delivery_status`、`registry_gate` 和 `packages`。`script_contract` 默认 `{ "total_duration_seconds": 30, "segment_boundary_seconds": 15, "min_shots": 8, "max_shots": 12 }`；用户指定不同时，以清单值验收。全量模式使用 `delivery_scope=full`、`delivery_status=complete`、`registry_gate=passed`。部分模式使用 `delivery_scope=partial`、`delivery_status=partial`；所有已扫描集都通过时可用 `passed_for_scanned_episodes`，存在被阻塞集但仍有通过包时用 `partial_pass`。`packages` 仅列本次 stage 中的候选包；每项必须含 `image_audit.person_images` 与 `image_audit.scene_images`，逐图记录文件名、`ocr_status: complete`、`ocr_engine`、`ocr_languages`（至少含 `zh-Hans`、`zh-Hant`、`chi_sim` 或 `chi_tra` 之一）、`ocr_text`、`text_free`、`clarity` 和 `manual_review`；人物图另记 `single_person: true`。OCR 结果非空或目视复核发现文字时不得标记 `text_free: true`。发布只复制 `passed_packages`。
 
 `人物角色注册表.json` 必须包含 `run_id`、`source_manifest_sha256`、`episode_scans` 和 `scanned_episodes`。全量模式要求待核验和未匹配候选清零；部分模式允许保留明确绑定到 blocked episode 的待核项，不得让它们阻塞其他通过包。`待核验` 不得自动转换为 `无合格单人物图`。
 

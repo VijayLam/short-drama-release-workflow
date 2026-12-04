@@ -520,6 +520,19 @@ def validate_character_library(
                 review.get(field) != "通过" for field in ("单人", "无可见文字", "清晰度", "身份一致性")
             ):
                 issues.append(f"角色{name}:{filename}缺少单人/无文字/清晰度/身份审核通过证据")
+            if isinstance(review, dict):
+                ocr_status = review.get("OCR状态", review.get("ocr_status"))
+                ocr_text = review.get("OCR结果", review.get("ocr_text"))
+                ocr_languages = review.get("OCR语言", review.get("ocr_languages"))
+                if ocr_status != "complete" or not isinstance(ocr_text, list):
+                    issues.append(f"角色{name}:{filename}缺少完整OCR结果")
+                elif ocr_text:
+                    issues.append(f"角色{name}:{filename}OCR发现可见文字")
+                if not isinstance(ocr_languages, list) or not any(
+                    language in {"zh-Hans", "zh-Hant", "chi_sim", "chi_tra"}
+                    for language in ocr_languages
+                ):
+                    issues.append(f"角色{name}:{filename}缺少中文OCR语言证据")
             if not (review or {}).get("来源集数") or not (review or {}).get("时间码"):
                 issues.append(f"角色{name}:{filename}缺少来源集数或时间码")
             issues.extend(f"{filename}:{issue}" for issue in check_image(image_path, image_cache))
@@ -614,6 +627,11 @@ def validate_package_image_audit(
                 issues.append(f"{Path(name).name}:{label}OCR 检出可见文字")
             if not str(row.get("ocr_engine") or "").strip():
                 issues.append(f"{Path(name).name}:{label}缺少 OCR 引擎信息")
+            languages = row.get("ocr_languages")
+            if not isinstance(languages, list) or not all(isinstance(value, str) for value in languages):
+                issues.append(f"{Path(name).name}:{label}缺少 OCR 识别语言证据")
+            elif not any(value in {"zh-Hans", "zh-Hant", "chi_sim", "chi_tra"} for value in languages):
+                issues.append(f"{Path(name).name}:{label}没有中文 OCR 识别能力")
             if row.get("manual_review") != "pass":
                 issues.append(f"{Path(name).name}:{label}缺少原尺寸人工复核通过记录")
             if row.get("text_free") is not True or row.get("burned_subtitle") is True:

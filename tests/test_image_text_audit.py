@@ -39,6 +39,7 @@ class ImageTextAuditTests(unittest.TestCase):
             raw = {
                 "schema": 1,
                 "engine": "test-ocr",
+                "recognition_languages": ["zh-Hans", "en-US"],
                 "images": [{"path": str(image), "status": "complete", "text": [], "confidence": [], "error": None}],
             }
             result = audit.normalize_results(paths, raw)
@@ -59,6 +60,7 @@ class ImageTextAuditTests(unittest.TestCase):
             raw = {
                 "schema": 1,
                 "engine": "test-ocr",
+                "recognition_languages": ["zh-Hans", "en-US"],
                 "images": [{"path": str(image), "status": "complete", "text": ["字幕"], "confidence": [0.9], "error": None}],
             }
             evidence = audit.normalize_results([image.resolve()], raw)[0]
@@ -71,12 +73,30 @@ class ImageTextAuditTests(unittest.TestCase):
             source.mkdir()
             image = source / "frame.png"
             image.write_bytes(b"image")
-            failed = {"engine": "test-ocr", "images": [{"path": str(image), "status": "failed", "text": []}]}
+            failed = {
+                "engine": "test-ocr",
+                "recognition_languages": ["zh-Hans", "en-US"],
+                "images": [{"path": str(image), "status": "failed", "text": []}],
+            }
             with self.assertRaisesRegex(RuntimeError, "ocr_incomplete"):
                 audit.normalize_results([image.resolve()], failed)
-            wrong_path = {"engine": "test-ocr", "images": [{"path": str(source / "other.png"), "status": "complete", "text": []}]}
+            wrong_path = {
+                "engine": "test-ocr",
+                "recognition_languages": ["zh-Hans", "en-US"],
+                "images": [{"path": str(source / "other.png"), "status": "complete", "text": []}],
+            }
             with self.assertRaisesRegex(RuntimeError, "ocr_result_path_mismatch"):
                 audit.normalize_results([image.resolve()], wrong_path)
+
+    def test_empty_ocr_text_without_chinese_language_is_not_clean_evidence(self) -> None:
+        image = Path("/tmp/test.png")
+        raw = {
+            "engine": "test-ocr",
+            "recognition_languages": ["en-US"],
+            "images": [{"path": str(image), "status": "complete", "text": []}],
+        }
+        with self.assertRaisesRegex(RuntimeError, "ocr_chinese_language_unverified"):
+            audit.normalize_results([image], raw)
 
 
 if __name__ == "__main__":

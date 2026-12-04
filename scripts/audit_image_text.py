@@ -66,6 +66,11 @@ def run_vision(paths: list[Path], timeout: int) -> dict[str, Any]:
         raise RuntimeError("ocr_engine_returned_invalid_json") from exc
     if result.get("engine") != "Apple Vision VNRecognizeTextRequest":
         raise RuntimeError("ocr_engine_identity_unverified")
+    languages = result.get("recognition_languages")
+    if not isinstance(languages, list) or not any(
+        language in {"zh-Hans", "zh-Hant"} for language in languages
+    ):
+        raise RuntimeError("ocr_chinese_language_unverified")
     return result
 
 
@@ -95,14 +100,24 @@ def run_tesseract(paths: list[Path], timeout: int) -> dict[str, Any]:
             continue
         text = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
         rows.append({"path": str(path), "status": "complete", "text": text, "error": None})
-    return {"schema": 1, "engine": f"Tesseract {lang}", "images": rows}
+    return {
+        "schema": 1,
+        "engine": f"Tesseract {lang}",
+        "recognition_languages": lang.split("+"),
+        "images": rows,
+    }
 
 
 def normalize_results(paths: list[Path], raw: dict[str, Any]) -> list[dict[str, Any]]:
     rows = raw.get("images")
     engine = str(raw.get("engine") or "").strip()
+    languages = raw.get("recognition_languages")
     if not engine or not isinstance(rows, list) or len(rows) != len(paths):
         raise RuntimeError("ocr_result_image_count_or_engine_mismatch")
+    if not isinstance(languages, list) or not all(isinstance(value, str) for value in languages):
+        raise RuntimeError("ocr_recognition_languages_missing")
+    if not any(value in {"zh-Hans", "zh-Hant", "chi_sim", "chi_tra"} for value in languages):
+        raise RuntimeError("ocr_chinese_language_unverified")
     normalized = []
     for expected, row in zip(paths, rows):
         if not isinstance(row, dict) or Path(str(row.get("path") or "")).resolve() != expected:
@@ -118,6 +133,7 @@ def normalize_results(paths: list[Path], raw: dict[str, Any]) -> list[dict[str, 
             "file": expected.name,
             "ocr_status": "complete",
             "ocr_engine": engine,
+            "ocr_languages": languages,
             "ocr_text": texts,
             "ocr_confidence": confidence,
             "text_free": len(texts) == 0,

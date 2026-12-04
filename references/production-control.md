@@ -78,20 +78,40 @@ status
 errors
 \`\`\`
 
+## 原始证据与运行回执
+
+- 角色和剧情事实必须能回到源视频的具体集数与时间码；媒体流、时长、尺寸和帧时间由源文件及 `ffprobe` 读取。已有缓存只有在源 SHA256、文件状态和规则版本相符时可复用。
+- `ffprobe` 可枚举媒体流、帧和字幕信息；不要为少量截图默认做整集 `-show_frames` 扫描。FFmpeg 输入侧 `-ss` 会先定位到附近 seek point；`-accurate_seek` 会解码并丢弃到目标位置，因此最终图必须校验实际 PTS/time_base，不能用请求时间冒充真实帧时间。
+- macOS Vision 每次运行前查询当前系统支持的识别语言，选择简体/繁体中文及可用英语；无中文识别能力时阻塞 OCR，不得生成 `text_free=true`。其他 OCR 引擎也须在回执中列出实际语言。OCR 结果用于发现画面文字，不作“绝对无字”证明；识别结果为空仍须对正式图片原尺寸目视确认。
+- 只在唯一 `run_manifest.json` 记录：开始/截止/结束时间、源集数、已交付/阻塞集数、实际并行峰值、阶段耗时、每个截图目标首选/替补次数、总验收状态和主要阻塞原因。阶段计时来自实际工具/worker 起止时间；没有测到就写“未记录”，禁止按经验拆分总耗时或报告未经实测的提速比例。
+- 对 Skill 或工具改版，用同一集真实视频、同一交付合同比较改版前后的整集总耗时及阶段耗时。合成样片、单帧抽取、manifest 建立只能作为对应子步骤的基准，不能外推成30集端到端速度。
+- 把机器可验证和必须人工判断的项目分开：机器检查源 PTS/time_base、像素尺寸、OCR 结果、文件引用和脚本时间轴；人工只检查最终入选图的身份、单人边界、脸部/动作清晰度、场景作用，以及脚本与源事实是否混淆。不得为未交付候选保存审计档案。
+- 工具依据：[`ffprobe`](https://ffmpeg.org/ffprobe.html) 和 [FFmpeg seek](https://ffmpeg.org/ffmpeg.html) 用于读取媒体与验证帧时间；Apple Vision 的 [支持语言查询](https://developer.apple.com/documentation/vision/vnrecognizetextrequest/supportedrecognitionlanguages()) 和 [文本识别请求](https://developer.apple.com/documentation/vision/vnrecognizetextrequest) 用于筛查最终图片文字，识别结果仍需原尺寸目视确认。
+
 ## 依赖指纹
 
-只保存一份运行记录，汇总本次源文件、规则版本、已交付集、阻塞原因、总耗时和状态：
+只保存一份运行记录，使用实际时间戳汇总本次源文件、规则版本、已交付集、阻塞原因、耗时和状态：
 
 \`\`\`text
 run_id
+started_at
+absolute_deadline_at
+finished_at
 source_files
 source_sha256_once_per_file
 rule_versions
+actual_peak_parallel_workers
+stage_wall_seconds: input_manifest, role_scene_coverage, asset_extract_ocr, script, validation
+candidate_target_count
+fallback_attempt_count
 delivered_episodes
 blocked_episodes_and_reasons
-elapsed_minutes
+validation_status
 delivery_status
 \`\`\`
+
+各阶段用阶段起止时间记录墙钟秒数；并行阶段可以重叠，不把 worker 秒数累加冒充总时长。无计时依据写 `null`，禁止按经验拆分总耗时。
+每集 `episode_result.json` 同时记录该集的起止时间、同名阶段耗时、截图目标/替补数、出镜人物集合、最终图片验收和通过/阻塞原因；协调者用实际记录汇总，不重复保存逐图审核台账。
 
 脚本模板变更只重生成脚本及其下游包；图像规则变更只重做候选、资产和引用包；源视频变更只重跑受影响集及依赖闭包。未变化集必须复用已验证结果。
 

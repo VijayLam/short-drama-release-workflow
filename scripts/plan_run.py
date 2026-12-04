@@ -16,8 +16,8 @@ from typing import Any
 from path_guard import OutputPathError, resolve_output_path
 
 DEFAULTS = {
-    "skill_version": "2026.12-fast-selected-frame-extract-v9",
-    "image_rule_version": "2026.12-one-pick-final-audit-v6",
+    "skill_version": "2026.12-source-evidence-acceptance-v11",
+    "image_rule_version": "2026.12-one-pick-final-audit-chinese-ocr-v7",
     "script_template_version": "2026.11-seedance-prompt-v2-manifest-timing-contract",
     "analysis_model_version": "vision-caption-ocr-v1-optional-ollama-asr",
 }

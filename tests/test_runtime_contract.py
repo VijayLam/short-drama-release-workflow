@@ -87,6 +87,7 @@ class RuntimeContractTests(unittest.TestCase):
                     "single_person": True,
                     "ocr_status": "complete",
                     "ocr_engine": "mock-ocr",
+                    "ocr_languages": ["zh-Hans", "en-US"],
                     "ocr_text": [],
                     "text_free": True,
                     "clarity": "pass",
@@ -96,6 +97,7 @@ class RuntimeContractTests(unittest.TestCase):
                     "file": scenes[0].name,
                     "ocr_status": "complete",
                     "ocr_engine": "mock-ocr",
+                    "ocr_languages": ["zh-Hans", "en-US"],
                     "ocr_text": [],
                     "text_free": True,
                     "clarity": "pass",
@@ -111,6 +113,10 @@ class RuntimeContractTests(unittest.TestCase):
         expected["image_audit"]["scene_images"][0]["ocr_text"] = ["字幕文字"]
         issues = validate_package_image_audit(expected, people, scenes)
         self.assertTrue(any("OCR 检出可见文字" in issue for issue in issues))
+        expected["image_audit"]["scene_images"][0]["ocr_text"] = []
+        expected["image_audit"]["scene_images"][0]["ocr_languages"] = ["en-US"]
+        issues = validate_package_image_audit(expected, people, scenes)
+        self.assertTrue(any("没有中文 OCR 识别能力" in issue for issue in issues))
 
     def test_only_one_script_package_is_allowed_per_episode(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

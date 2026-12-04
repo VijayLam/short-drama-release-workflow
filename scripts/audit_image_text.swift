@@ -13,10 +13,11 @@ struct ImageAudit: Codable {
 struct AuditResult: Codable {
     let schema: Int
     let engine: String
+    let recognition_languages: [String]
     let images: [ImageAudit]
 }
 
-func audit(_ path: String) -> ImageAudit {
+func audit(_ path: String, languages: [String]) -> ImageAudit {
     let url = URL(fileURLWithPath: path)
     guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
           let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
@@ -26,7 +27,7 @@ func audit(_ path: String) -> ImageAudit {
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     request.usesLanguageCorrection = false
-    request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+    request.recognitionLanguages = languages
 
     do {
         try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
@@ -65,10 +66,24 @@ do {
         throw NSError(domain: "audit_image_text", code: 1, userInfo: [NSLocalizedDescriptionKey: "images_json_must_be_string_list"])
     }
 
+    let languageProbe = VNRecognizeTextRequest()
+    languageProbe.recognitionLevel = .accurate
+    let supportedLanguages = try languageProbe.supportedRecognitionLanguages()
+    let preferredLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+    let selectedLanguages = preferredLanguages.filter { supportedLanguages.contains($0) }
+    guard selectedLanguages.contains("zh-Hans") || selectedLanguages.contains("zh-Hant") else {
+        throw NSError(
+            domain: "audit_image_text",
+            code: 2,
+            userInfo: [NSLocalizedDescriptionKey: "ocr_chinese_language_unavailable"]
+        )
+    }
+
     let result = AuditResult(
         schema: 1,
         engine: "Apple Vision VNRecognizeTextRequest",
-        images: paths.map(audit)
+        recognition_languages: selectedLanguages,
+        images: paths.map { audit($0, languages: selectedLanguages) }
     )
     let output = try JSONEncoder().encode(result)
     FileHandle.standardOutput.write(output)
