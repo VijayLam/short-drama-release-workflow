@@ -27,6 +27,8 @@ FULL_TEXT_STATES = {"audio_human_verified", "embedded_subtitle_complete"}
 OCR_LANGUAGES = {"zh-Hans", "zh-Hant", "chi_sim", "chi_tra"}
 REQUIRED_STAGES = {"input_manifest", "role_scene_coverage", "asset_extract_ocr", "script", "validation"}
 CONFIRMED_IDENTITY = {"confirmed", "已确认"}
+VALID_GENDERS = {"女", "男", "未知"}
+VALID_ROLES = {"女主", "男主", "女配", "男配", "反派", "家属/长辈", "其他", "待确认"}
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -81,6 +83,7 @@ def validate_asset(
     hashes: dict[str, str],
     item: dict[str, Any],
     asset_type: str,
+    expected_name: str | None = None,
 ) -> tuple[str | None, list[str]]:
     issues: list[str] = []
     filename = str(item.get("file") or "")
@@ -90,6 +93,13 @@ def validate_asset(
     expected_dir = "人物" if asset_type == "person" else "场景"
     if PurePosixPath(filename).parts[0] != expected_dir:
         issues.append(f"资产不在{expected_dir}/目录:{filename}")
+    filename_parts = PurePosixPath(filename).stem.split("_")
+    if asset_type == "person":
+        has_episode_time = re.search(r"第\d+集_00分\d{2}\.\d秒", PurePosixPath(filename).stem) is not None
+        if len(filename_parts) < 6 or filename_parts[0] != "人物" or filename_parts[1] != expected_name or not has_episode_time:
+            issues.append(f"人物图片名必须绑定已核实名字或候选编号:{filename}")
+    elif len(filename_parts) < 5 or filename_parts[0] != "场景" or re.search(r"第\d+集_00分\d{2}\.\d秒", PurePosixPath(filename).stem) is None:
+        issues.append(f"场景图片名不符合场景/地点/状态/集数/时间格式:{filename}")
     if target.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
         issues.append(f"图片格式不支持:{filename}")
     try:
@@ -135,6 +145,80 @@ def validate_asset(
     if asset_type == "scene" and item.get("scene_empty") is not True:
         issues.append(f"场景图未确认无人:{filename}")
     return filename, issues
+
+
+def validate_lead_roles(
+    root: Path,
+    hashes: dict[str, str],
+    registry: dict[str, Any],
+    characters: dict[str, dict[str, Any]],
+) -> list[str]:
+    issues: list[str] = []
+    role_doc = safe_file(root, "人物角色说明.md")
+    if role_doc is None or role_doc.stat().st_size == 0:
+        return ["缺少非空人物角色说明.md"]
+    role_doc_text = role_doc.read_text(encoding="utf-8", errors="replace")
+    for name, character in characters.items():
+        if character.get("name_status") == "confirmed" and name not in role_doc_text:
+            issues.append(f"人物角色说明.md 未列出已确认姓名:{name}")
+    lead_roles = registry.get("lead_roles")
+    if not isinstance(lead_roles, dict):
+        return ["人物角色注册表缺少女主/男主映射 lead_roles"]
+    for key, role_name, allowed_gender in (
+        ("female_lead", "女主", {"女", "female"}),
+        ("male_lead", "男主", {"男", "male"}),
+    ):
+        item = lead_roles.get(key)
+        if not isinstance(item, dict):
+            issues.append(f"缺少{role_name}身份记录")
+            continue
+        status = str(item.get("status") or "")
+        evidence = item.get("evidence")
+        if not isinstance(evidence, list) or not evidence:
+            issues.append(f"{role_name}缺少姓名/身份来源证据")
+            evidence = []
+        for proof in evidence:
+            if not isinstance(proof, dict):
+                issues.append(f"{role_name}证据格式无效")
+                continue
+            ep = episode_key(proof.get("episode_key", ""))
+            try:
+                seconds = float(proof["time_seconds"])
+                valid_time = math.isfinite(seconds) and seconds >= 0
+            except (KeyError, TypeError, ValueError):
+                valid_time = False
+            if ep not in hashes or proof.get("source_sha256") != hashes.get(ep) or not valid_time:
+                issues.append(f"{role_name}证据没有绑定有效集数、源指纹和时间码")
+            if not proof.get("source_text") or not proof.get("evidence_type"):
+                issues.append(f"{role_name}证据缺少片中文字/画面依据")
+
+        if status == "not_applicable":
+            continue
+        if status != "confirmed":
+            issues.append(f"{role_name}身份未确认，不能作为正式生成角色")
+            continue
+        name = str(item.get("name") or "").strip()
+        gender = str(item.get("gender") or "").strip()
+        if not name or gender not in allowed_gender or item.get("role") != role_name:
+            issues.append(f"{role_name}姓名、性别或角色分类字段不规范")
+            continue
+        if not str(item.get("narrative_evidence") or "").strip():
+            issues.append(f"{role_name}{name}缺少剧情主线依据，不能仅凭亲属关系定主角")
+        if name not in role_doc_text or role_name not in role_doc_text:
+            issues.append(f"人物角色说明.md 未列出{role_name}姓名:{name}")
+        character = characters.get(name)
+        if character is None:
+            issues.append(f"{role_name}没有对应的同名角色档案:{name}")
+            continue
+        files = item.get("asset_files")
+        registered = set(map(str, character.get("assets") or []))
+        if not isinstance(files, list) or not files or not set(map(str, files)).issubset(registered):
+            issues.append(f"{role_name}{name}缺少已绑定的单人图片")
+            continue
+        for filename in files:
+            if safe_file(root, filename) is None:
+                issues.append(f"{role_name}{name}图片不存在或路径无效:{filename}")
+    return issues
 
 
 def validate_timing(run: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -227,6 +311,22 @@ def validate_source_extraction(source: Path, output: Path, allow_partial: bool =
         files = character.get("assets") or []
         evidence = character.get("asset_evidence") or []
         issues: list[str] = []
+        name_status = character.get("name_status")
+        gender = character.get("gender")
+        narrative_role = character.get("narrative_role")
+        if gender not in VALID_GENDERS:
+            issues.append(f"人物性别状态缺失或无效:{label}")
+        if narrative_role not in VALID_ROLES:
+            issues.append(f"人物叙事分类缺失或无效:{label}")
+        if name_status == "confirmed":
+            if not character.get("name") or character.get("name") != label:
+                issues.append(f"已确认人物必须用姓名作为正式标识:{label}")
+        elif name_status == "pending":
+            candidate_id = str(character.get("candidate_id") or "")
+            if not re.fullmatch(r"P\d{3}", candidate_id) or narrative_role != "待确认":
+                issues.append(f"待核人物必须使用唯一候选编号并标记待确认:{label}")
+        else:
+            issues.append(f"人物必须明确标记姓名 confirmed 或 pending:{label}")
         appearances = character.get("appearances")
         if not isinstance(appearances, list):
             issues.append(f"人物缺少逐集出镜记录:{label}")
@@ -254,9 +354,13 @@ def validate_source_extraction(source: Path, output: Path, allow_partial: bool =
             item = evidence_by_file.get(str(filename))
             if item is None:
                 continue
-            _, item_issues = validate_asset(output, hashes, item, "person")
+            candidate_id = str(character.get("candidate_id") or "").strip()
+            expected_name = f"候选{candidate_id}" if candidate_id else label
+            _, item_issues = validate_asset(output, hashes, item, "person", expected_name)
             issues.extend(item_issues)
         character_asset_issues[label] = issues
+
+    root_issues.extend(validate_lead_roles(output, hashes, registry, character_records))
 
     scene_assets = registry.get("scene_assets")
     if not isinstance(scene_assets, list):

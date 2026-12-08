@@ -43,6 +43,10 @@ class SourceExtractionValidationTests(unittest.TestCase):
         self.make_image(self.output / self.scene_path)
         self.write_json(self.output / "人物角色注册表.json", self.registry())
         self.write_json(self.output / "run_manifest.json", self.run_manifest())
+        (self.output / "人物角色说明.md").write_text(
+            "# 人物角色说明\n女主：主角\n男主：本样例无男性主角。\n",
+            encoding="utf-8",
+        )
         (self.output / "原片脚本").mkdir()
         (self.output / "原片脚本" / "第01集.md").write_text("# 第01集\n原片文字与动作记录。", encoding="utf-8")
 
@@ -81,10 +85,44 @@ class SourceExtractionValidationTests(unittest.TestCase):
             "characters": [{
                 "name": "主角",
                 "identity_status": "confirmed",
+                "name_status": "confirmed",
+                "gender": "女",
+                "narrative_role": "女主",
                 "appearances": [{"episode_key": "e001", "time_seconds": 1.0}],
                 "assets": [self.person_path],
                 "asset_evidence": [self.asset(self.person_path, "person")],
             }],
+            "lead_roles": {
+                "female_lead": {
+                    "status": "confirmed",
+                    "name": "主角",
+                    "gender": "女",
+                    "role": "女主",
+                    "narrative_evidence": "本样例的唯一可见角色推动主要冲突。",
+                    "asset_files": [self.person_path],
+                    "evidence": [{
+                        "episode_key": "e001",
+                        "source_sha256": self.source_hash,
+                        "time_seconds": 1.0,
+                        "source_text": "片中身份字卡确认",
+                        "evidence_type": "on_screen_identity_card",
+                    }],
+                },
+                "male_lead": {
+                    "status": "not_applicable",
+                    "name": "",
+                    "gender": "unknown",
+                    "role": "无",
+                    "asset_files": [],
+                    "evidence": [{
+                        "episode_key": "e001",
+                        "source_sha256": self.source_hash,
+                        "time_seconds": 1.0,
+                        "source_text": "样例盘点未发现男性主角",
+                        "evidence_type": "episode_inventory",
+                    }],
+                },
+            },
             "scene_assets": [{
                 **self.asset(self.scene_path, "scene"),
                 "scene_id": "客厅",
@@ -145,6 +183,35 @@ class SourceExtractionValidationTests(unittest.TestCase):
         result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
         self.assertEqual(exit_code, 2)
         self.assertTrue(any("出镜人物未登记或缺图" in issue for issue in result["episode_results"]["e001"]["issues"]))
+
+    def test_confirmed_female_lead_requires_a_linked_person_image(self) -> None:
+        registry = self.registry()
+        registry["lead_roles"]["female_lead"]["asset_files"] = []
+        self.write_json(self.output / "人物角色注册表.json", registry)
+        result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
+        self.assertEqual(exit_code, 2)
+        self.assertTrue(any("女主主角缺少已绑定的单人图片" in issue for issue in result["root_issues"]))
+
+    def test_person_filename_cannot_use_clothing_as_character_name(self) -> None:
+        registry = self.registry()
+        generic = "人物/人物_灰衣女性_站立_平静_第01集_00分01.0秒.png"
+        self.make_image(self.output / generic)
+        registry["characters"][0]["assets"] = [generic]
+        evidence = registry["characters"][0]["asset_evidence"][0]
+        evidence["file"] = generic
+        self.write_json(self.output / "人物角色注册表.json", registry)
+        result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
+        self.assertEqual(exit_code, 2)
+        self.assertTrue(any("图片名必须绑定已核实名字" in issue for issue in result["episode_results"]["e001"]["issues"]))
+
+    def test_lead_gender_and_role_must_match_slot(self) -> None:
+        registry = self.registry()
+        registry["lead_roles"]["female_lead"]["gender"] = "男"
+        registry["lead_roles"]["female_lead"]["role"] = "男主"
+        self.write_json(self.output / "人物角色注册表.json", registry)
+        result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
+        self.assertEqual(exit_code, 2)
+        self.assertTrue(any("女主姓名、性别或角色分类字段不规范" in issue for issue in result["root_issues"]))
 
     def test_registry_appearance_missing_from_episode_inventory_blocks(self) -> None:
         registry = self.registry()

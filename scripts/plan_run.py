@@ -16,7 +16,7 @@ from typing import Any
 from path_guard import OutputPathError, resolve_output_path
 
 DEFAULTS = {
-    "skill_version": "2026.12-source-extraction-gate-v12",
+    "skill_version": "2026.12-named-lead-role-gate-v13",
     "image_rule_version": "2026.12-one-pick-final-audit-chinese-ocr-v7",
     "script_template_version": "2026.11-seedance-prompt-v2-manifest-timing-contract",
     "analysis_model_version": "vision-caption-ocr-v1-optional-ollama-asr",

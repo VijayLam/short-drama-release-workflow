@@ -182,10 +182,12 @@ visual_review_status
 原片提取必须运行 `scripts/validate_source_extraction.py <源目录> --output <源目录内输出目录> --json`；请求部分交付时增加 `--partial`。验收器只读取本地输入清单、注册表、运行清单、脚本和最终图片，不扫描视频，也不再次运行 OCR/ASR。
 
 - 输入清单使用 `<源目录>/.short-drama-cache/manifest.json`；输入清单与运行清单都保存同一个排序后的 `episode_key + SHA256` 指纹 `source_manifest_sha256`，每集盘点和每张图片都保存对应的 `source_sha256`。
-- `人物角色注册表.json` 必须含 `episode_inventory`、`characters` 和 `scene_assets`。每集记录源 SHA、状态、实际出镜人物、实际地点、脚本相对路径及 `text_status`。角色记录姓名或可辨认暂称、身份状态、逐集 `appearances`、1—5张图片路径，以及逐图 `asset_evidence`；注册表出镜集数必须与每集 `visible_characters` 双向一致。场景记录含 `scene_id` 和逐图证据。
+- `人物角色注册表.json` 必须含 `episode_inventory`、`characters`、`scene_assets` 和 `lead_roles`。每集记录源 SHA、状态、实际出镜人物、实际地点、脚本相对路径及 `text_status`。角色记录姓名/候选编号、性别、叙事分类、身份状态、逐集 `appearances`、1—5张图片路径，以及逐图 `asset_evidence`；注册表出镜集数必须与每集 `visible_characters` 双向一致。场景记录含 `scene_id` 和逐图证据。`lead_roles` 必须分别明确 `female_lead` 与 `male_lead` 的姓名、性别、叙事分类、原片身份依据、剧情主线依据和图片路径，或用带证据的 `not_applicable` 说明角色不存在。仅凭丈夫/妻子等亲属关系不能定主角。
+- `人物角色说明.md` 必须用用户可读格式列出男女主姓名、性别、主线角色分类、证据集数/时间/原文、对应图片路径或“缺图/未核验”状态；不能只写视觉暂称或生成器内部字段。
 - 每张图片证据至少有 `file`、`episode_key`、`source_sha256`、`requested_seconds`、真实 `actual_pts_ticks`、`time_base`、实际 `image_dimensions`、中文 OCR 语言与结果、人工清晰度和用途结论；人物必须有 `single_person=true`，场景必须有 `scene_empty=true`。裁切图另登记源尺寸和裁切坐标。
 - `run_manifest.json` 记录 `started_at`、`deadline_at`、`finished_at`、`hard_limit_seconds`、`actual_elapsed_seconds`、完整 `episode_status` 和 `stage_events`。必需计时阶段为 `input_manifest`、`role_scene_coverage`、`asset_extract_ocr`、`script`、`validation`；ASR 可选。每个已运行阶段必须有起止时间和实测 `wall_seconds`。
 - `episode_status` 覆盖输入清单全部集，值为 `complete`、`partial`、`blocked` 或 `unscanned`；`delivered_episodes` 只列通过本集人物、场景、脚本和来源证据检查的集。角色/地点漏图、图片不合格、源指纹不符、PTS/time_base 缺失或脚本空缺会阻塞对应集。
+- 男女主姓名必须能回溯到原片身份卡、演职员信息或明确人物对白；身份字卡与截图没有直接对应证据时，禁止把现有泛化图片改名冒充男女主素材。已确认姓名但缺少干净单人图的主角不能通过完整验收。
 - 不带 `--partial` 时，仅全剧完整通过返回 `passed/0`。带 `--partial` 时，至少一集通过本集门槛才返回 `partial_passed/0`；无可交付集仍返回 `blocked/2`。部分状态退出码为0不等于全剧完成。
 
 ## 创作脚本结构门禁
