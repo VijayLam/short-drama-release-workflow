@@ -11,9 +11,21 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from path_guard import OutputPathError, resolve_output_path  # noqa: E402
 from plan_run import DEFAULTS, build_plan  # noqa: E402
 from delivery_fingerprint import compute  # noqa: E402
+from build_input_manifest import source_manifest_fingerprint  # noqa: E402
 
 
 class FastPlanTests(unittest.TestCase):
+    def test_source_manifest_fingerprint_is_order_independent(self) -> None:
+        episodes = [
+            {"episode_key": "e002", "sha256": "b" * 64},
+            {"episode_key": "e001", "sha256": "a" * 64},
+        ]
+        reversed_episodes = list(reversed(episodes))
+        self.assertEqual(
+            source_manifest_fingerprint(episodes),
+            source_manifest_fingerprint(reversed_episodes),
+        )
+
     def test_formal_output_must_stay_under_source(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             source = Path(temp) / "source"

@@ -1,16 +1,54 @@
 from __future__ import annotations
 
-import sys
+import contextlib
+import io
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from run_asr_batch import cache_matches, normalize_transcription, transcribe_local, validate_loopback_host
+from run_asr_batch import (
+    cache_matches,
+    main,
+    normalize_transcription,
+    select_episode,
+    transcribe_local,
+    validate_loopback_host,
+)
 
 
 class ASRCacheTests(unittest.TestCase):
+    def test_asr_requires_one_known_episode(self) -> None:
+        available = {"e001", "e002"}
+        self.assertEqual(select_episode(["e002"], available), "e002")
+        for requested in (None, [], ["e001", "e002"], ["e099"]):
+            with self.subTest(requested=requested), self.assertRaises(ValueError):
+                select_episode(requested, available)
+
+    def test_cli_rejects_default_whole_series_before_model_access(self) -> None:
+        with (
+            patch.object(sys, "argv", ["run_asr_batch.py", "/tmp/source"]),
+            patch("run_asr_batch.get_local_model") as get_model,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            with self.assertRaises(SystemExit) as result:
+                main()
+        self.assertEqual(result.exception.code, 2)
+        get_model.assert_not_called()
+
+    def test_cli_rejects_multiple_episodes_before_model_access(self) -> None:
+        with (
+            patch.object(sys, "argv", ["run_asr_batch.py", "/tmp/source", "--episode", "e001", "--episode", "e002"]),
+            patch("run_asr_batch.get_local_model") as get_model,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            with self.assertRaises(SystemExit) as result:
+                main()
+        self.assertEqual(result.exception.code, 2)
+        get_model.assert_not_called()
+
     def test_cache_requires_matching_source_and_fingerprint(self) -> None:
         cached = {
             "status": "ready",

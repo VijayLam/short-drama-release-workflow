@@ -59,6 +59,16 @@ def sha256_file(path: Path, chunk_size: int = 8 * 1024 * 1024) -> str:
     return digest.hexdigest()
 
 
+def source_manifest_fingerprint(episodes: list[dict[str, Any]]) -> str:
+    pairs = sorted(
+        (str(item["episode_key"]), str(item["sha256"]))
+        for item in episodes
+        if item.get("episode_key") and item.get("sha256")
+    )
+    raw = json.dumps(pairs, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def ffprobe(path: Path) -> tuple[dict[str, Any], str | None]:
     cmd = [
         "ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -184,7 +194,7 @@ def main() -> int:
     parser.add_argument("source", type=Path, help="包含正式短剧视频的源文件夹")
     parser.add_argument("--cache", type=Path, default=None, help="缓存目录，默认源目录/.short-drama-cache")
     parser.add_argument("--workers", type=int, default=0, help="并行 worker 数，默认自动限制在1—4")
-    parser.add_argument("--skill-version", default="2026.11-production-control-v5-pts-frame-extraction")
+    parser.add_argument("--skill-version", default="2026.12-source-extraction-gate-v12")
     parser.add_argument("--include-subfolders", action="store_true", help="显式允许扫描子目录视频")
     parser.add_argument("--trust-metadata-cache", action="store_true", help="仅在源文件不会被原地替换时，用大小和mtime跳过SHA256")
     args = parser.parse_args()
@@ -227,6 +237,7 @@ def main() -> int:
         "workers": workers,
         "elapsed_seconds": round(time.time() - started, 3),
         "status": "blocked" if failed or duplicates or not results else "ready",
+        "source_manifest_sha256": source_manifest_fingerprint(ready),
         "episodes": ready,
         "failed": failed,
         "excluded": excluded,

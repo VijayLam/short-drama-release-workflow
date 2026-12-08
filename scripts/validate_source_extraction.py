@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""Validate original-footage extraction packages against current source evidence."""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+from fractions import Fraction
+import hashlib
+import json
+import math
+from pathlib import Path, PurePosixPath
+import re
+from typing import Any
+
+from PIL import Image
+
+from path_guard import OutputPathError, resolve_output_path
+
+TEXT_STATES = {
+    "audio_human_verified",
+    "embedded_subtitle_complete",
+    "caption_text_only",
+    "asr_draft",
+    "partial",
+}
+FULL_TEXT_STATES = {"audio_human_verified", "embedded_subtitle_complete"}
+OCR_LANGUAGES = {"zh-Hans", "zh-Hant", "chi_sim", "chi_tra"}
+REQUIRED_STAGES = {"input_manifest", "role_scene_coverage", "asset_extract_ocr", "script", "validation"}
+CONFIRMED_IDENTITY = {"confirmed", "已确认"}
+
+
+def read_json(path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def episode_key(value: Any) -> str:
+    text = str(value).strip().lower()
+    match = re.fullmatch(r"e?(\d+)", text)
+    return f"e{int(match.group(1)):03d}" if match else text
+
+
+def input_hashes(manifest: dict[str, Any]) -> dict[str, str]:
+    return {
+        episode_key(item.get("episode_key")): str(item.get("sha256"))
+        for item in manifest.get("episodes", [])
+        if isinstance(item, dict)
+        and item.get("status") == "ready"
+        and item.get("episode_key")
+        and re.fullmatch(r"[0-9a-fA-F]{64}", str(item.get("sha256", "")))
+    }
+
+
+def source_fingerprint(hashes: dict[str, str]) -> str:
+    raw = json.dumps(sorted(hashes.items()), separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def safe_file(root: Path, value: Any) -> Path | None:
+    relative = PurePosixPath(str(value or ""))
+    if not relative.parts or relative.is_absolute() or ".." in relative.parts:
+        return None
+    candidate = root / Path(*relative.parts)
+    if candidate.is_symlink():
+        return None
+    target = candidate.resolve()
+    try:
+        target.relative_to(root.resolve())
+    except ValueError:
+        return None
+    if not target.is_file():
+        return None
+    return target
+
+
+def validate_asset(
+    root: Path,
+    hashes: dict[str, str],
+    item: dict[str, Any],
+    asset_type: str,
+) -> tuple[str | None, list[str]]:
+    issues: list[str] = []
+    filename = str(item.get("file") or "")
+    target = safe_file(root, filename)
+    if target is None:
+        return None, [f"资产路径无效或文件不存在:{filename}"]
+    expected_dir = "人物" if asset_type == "person" else "场景"
+    if PurePosixPath(filename).parts[0] != expected_dir:
+        issues.append(f"资产不在{expected_dir}/目录:{filename}")
+    if target.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
+        issues.append(f"图片格式不支持:{filename}")
+    try:
+        with Image.open(target) as image:
+            image.verify()
+        with Image.open(target) as image:
+            dimensions = [int(image.width), int(image.height)]
+    except Exception:
+        return filename, issues + [f"图片无法解码:{filename}"]
+    if dimensions[0] < 320 or dimensions[1] < 240:
+        issues.append(f"图片像素不足:{filename}:{dimensions[0]}x{dimensions[1]}")
+    if item.get("image_dimensions") != dimensions:
+        issues.append(f"登记尺寸与实际图片不一致:{filename}")
+
+    ep = episode_key(item.get("episode_key", ""))
+    if ep not in hashes or str(item.get("source_sha256", "")) != hashes.get(ep):
+        issues.append(f"资产未绑定当前源文件指纹:{filename}")
+    try:
+        pts = int(item["actual_pts_ticks"])
+        time_base = Fraction(str(item["time_base"]))
+        actual = float(pts * time_base)
+        if time_base <= 0 or not math.isfinite(actual):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        issues.append(f"PTS/time_base 缺失或无效:{filename}")
+        actual = None
+    try:
+        requested = float(item["requested_seconds"])
+        if not math.isfinite(requested) or actual is None or abs(actual - requested) > 0.25:
+            issues.append(f"实际帧与请求时间偏差超过0.25秒:{filename}")
+    except (KeyError, TypeError, ValueError):
+        issues.append(f"缺少请求时间:{filename}")
+
+    if item.get("manual_review") != "pass" or item.get("clarity") != "pass":
+        issues.append(f"人工清晰度/用途复核未通过:{filename}")
+    languages = set(item.get("ocr_languages") or [])
+    if not languages.intersection(OCR_LANGUAGES):
+        issues.append(f"缺少中文 OCR 证据:{filename}")
+    if item.get("ocr_text") != []:
+        issues.append(f"OCR 检出可读文字或结果缺失:{filename}")
+    if asset_type == "person" and item.get("single_person") is not True:
+        issues.append(f"人物图未确认只有目标人物:{filename}")
+    if asset_type == "scene" and item.get("scene_empty") is not True:
+        issues.append(f"场景图未确认无人:{filename}")
+    return filename, issues
+
+
+def validate_timing(run: dict[str, Any]) -> tuple[list[str], list[str]]:
+    issues: list[str] = []
+    warnings: list[str] = []
+    try:
+        started = datetime.fromisoformat(str(run["started_at"]))
+        deadline = datetime.fromisoformat(str(run["deadline_at"]))
+        finished = datetime.fromisoformat(str(run["finished_at"]))
+        limit = float(run["hard_limit_seconds"])
+        elapsed = float(run["actual_elapsed_seconds"])
+        if not (limit > 0 and limit <= 3600):
+            issues.append("hard_limit_seconds 必须在1—3600秒内")
+        if abs((deadline - started).total_seconds() - limit) > 2:
+            issues.append("deadline_at 与开始时间/硬时限不一致")
+        if abs((finished - started).total_seconds() - elapsed) > 2:
+            issues.append("actual_elapsed_seconds 与实际时间戳不一致")
+        if finished > deadline:
+            warnings.append("任务超过硬截止时间；只能按部分交付处理")
+    except (KeyError, TypeError, ValueError):
+        issues.append("缺少有效的开始、截止、结束时间或总耗时")
+
+    events = run.get("stage_events")
+    if not isinstance(events, list):
+        return issues + ["缺少实际阶段计时记录 stage_events"], warnings
+    seen: set[str] = set()
+    for event in events:
+        if not isinstance(event, dict) or not event.get("stage"):
+            issues.append("阶段计时记录格式无效")
+            continue
+        stage = str(event["stage"])
+        seen.add(stage)
+        try:
+            stage_start = datetime.fromisoformat(str(event["started_at"]))
+            stage_end = datetime.fromisoformat(str(event["finished_at"]))
+            wall = float(event["wall_seconds"])
+            if wall < 0 or abs((stage_end - stage_start).total_seconds() - wall) > 2:
+                issues.append(f"阶段耗时与真实起止时间不一致:{stage}")
+        except (KeyError, TypeError, ValueError):
+            issues.append(f"阶段缺少真实起止时间/耗时:{stage}")
+    missing = sorted(REQUIRED_STAGES - seen)
+    if missing:
+        issues.append("缺少必需阶段计时:" + ",".join(missing))
+    return issues, warnings
+
+
+def validate_source_extraction(source: Path, output: Path, allow_partial: bool = False) -> tuple[dict[str, Any], int]:
+    source = source.resolve()
+    root_issues: list[str] = []
+    cache_manifest = read_json(source / ".short-drama-cache" / "manifest.json")
+    run = read_json(output / "run_manifest.json")
+    registry = read_json(output / "人物角色注册表.json")
+    hashes = input_hashes(cache_manifest)
+    if cache_manifest.get("status") != "ready" or not hashes:
+        root_issues.append("当前源目录缺少 ready 的输入清单")
+    if not run:
+        root_issues.append("缺少或无法读取 run_manifest.json")
+    if not registry:
+        root_issues.append("缺少或无法读取人物角色注册表.json")
+    expected_fingerprint = source_fingerprint(hashes) if hashes else ""
+    if cache_manifest.get("source_manifest_sha256") != expected_fingerprint:
+        root_issues.append("输入清单缺少或未通过源指纹校验")
+    if run.get("source_manifest_sha256") != expected_fingerprint:
+        root_issues.append("运行记录未绑定当前源清单指纹")
+    timing_issues, timing_warnings = validate_timing(run)
+    root_issues.extend(timing_issues)
+
+    inventory = registry.get("episode_inventory")
+    if not isinstance(inventory, dict):
+        root_issues.append("人物角色注册表缺少 episode_inventory，无法证明逐集人物/场景覆盖")
+        inventory = {}
+    characters_value = registry.get("characters")
+    if isinstance(characters_value, dict):
+        characters = [dict(value, name=value.get("name") or key) for key, value in characters_value.items() if isinstance(value, dict)]
+    elif isinstance(characters_value, list):
+        characters = [item for item in characters_value if isinstance(item, dict)]
+    else:
+        characters = []
+        root_issues.append("characters 必须是角色对象列表或映射")
+
+    character_records: dict[str, dict[str, Any]] = {}
+    character_asset_issues: dict[str, list[str]] = {}
+    appearance_issues_by_episode: dict[str, list[str]] = {}
+    for character in characters:
+        label = str(character.get("name") or character.get("temporary_label") or "").strip()
+        if not label or label in character_records:
+            root_issues.append(f"角色名缺失或重复:{label or '(空)'}")
+            continue
+        character_records[label] = character
+        files = character.get("assets") or []
+        evidence = character.get("asset_evidence") or []
+        issues: list[str] = []
+        appearances = character.get("appearances")
+        if not isinstance(appearances, list):
+            issues.append(f"人物缺少逐集出镜记录:{label}")
+            appearances = []
+        for appearance in appearances:
+            if not isinstance(appearance, dict):
+                issues.append(f"人物出镜记录格式无效:{label}")
+                continue
+            ep = episode_key(appearance.get("episode_key", appearance.get("episode", "")))
+            record = inventory.get(ep) or inventory.get(ep.lstrip("e"))
+            visible = record.get("visible_characters") if isinstance(record, dict) else None
+            if ep not in hashes or not isinstance(visible, list) or label not in {str(value) for value in visible}:
+                issue = f"人物注册表与逐集出镜清单不一致:{ep}:{label}"
+                issues.append(issue)
+                appearance_issues_by_episode.setdefault(ep, []).append(issue)
+        if not isinstance(files, list) or not files or len(files) > 5 or len(set(map(str, files))) != len(files):
+            issues.append(f"人物图片数量须为1—5且不能重复:{label}")
+            files = files if isinstance(files, list) else []
+        evidence_by_file = {
+            str(item.get("file")): item for item in evidence if isinstance(item, dict) and item.get("file")
+        }
+        if set(map(str, files)) != set(evidence_by_file):
+            issues.append(f"人物图与来源证据未一一对应:{label}")
+        for filename in files:
+            item = evidence_by_file.get(str(filename))
+            if item is None:
+                continue
+            _, item_issues = validate_asset(output, hashes, item, "person")
+            issues.extend(item_issues)
+        character_asset_issues[label] = issues
+
+    scene_assets = registry.get("scene_assets")
+    if not isinstance(scene_assets, list):
+        scene_assets = []
+        root_issues.append("scene_assets 必须是场景证据列表")
+    scenes_by_id: dict[str, dict[str, Any]] = {}
+    scene_issues: dict[str, list[str]] = {}
+    for item in scene_assets:
+        if not isinstance(item, dict) or not item.get("scene_id"):
+            root_issues.append("场景证据缺少 scene_id")
+            continue
+        scene_id = str(item["scene_id"])
+        _, item_issues = validate_asset(output, hashes, item, "scene")
+        scenes_by_id.setdefault(scene_id, item)
+        scene_issues.setdefault(scene_id, []).extend(item_issues)
+
+    episode_status_raw = run.get("episode_status")
+    if not isinstance(episode_status_raw, dict):
+        root_issues.append("run_manifest 缺少逐集 episode_status")
+        episode_status_raw = {}
+    episode_status = {episode_key(key): str(value) for key, value in episode_status_raw.items()}
+    if set(episode_status) != set(hashes):
+        root_issues.append("逐集状态必须覆盖输入清单中的每一集，不能漏记或多记")
+    if run.get("delivery_status") == "complete" and any(value != "complete" for value in episode_status.values()):
+        root_issues.append("delivery_status=complete 与逐集 partial/blocked/unscanned 状态冲突")
+    delivered = {episode_key(value) for value in run.get("delivered_episodes", [])}
+    derived: dict[str, dict[str, Any]] = {}
+    for ep, claimed in episode_status.items():
+        if claimed not in {"complete", "partial", "blocked", "unscanned"}:
+            root_issues.append(f"集状态无效:{ep}:{claimed}")
+            continue
+        record = inventory.get(ep) or inventory.get(ep.lstrip("e"))
+        issues: list[str] = []
+        partial_reasons: list[str] = []
+        if claimed in {"complete", "partial", "blocked"} and not isinstance(record, dict):
+            issues.append(f"缺少逐集原片盘点:{ep}")
+        if isinstance(record, dict):
+            if record.get("source_sha256") != hashes.get(ep):
+                issues.append(f"逐集盘点未绑定当前源指纹:{ep}")
+            if record.get("status") not in {"complete", "partial", "blocked"}:
+                issues.append(f"逐集盘点状态无效:{ep}")
+            script_file = safe_file(output, record.get("script_file"))
+            if script_file is None or script_file.stat().st_size == 0:
+                issues.append(f"原片脚本文件缺失或为空:{ep}")
+            text_status = str(record.get("text_status") or "")
+            if text_status not in TEXT_STATES:
+                issues.append(f"原片文字证据状态无效:{ep}")
+            elif text_status not in FULL_TEXT_STATES:
+                partial_reasons.append(f"原片文字仅有{text_status}证据")
+            visible_characters = record.get("visible_characters") or []
+            for label in visible_characters:
+                key = str(label)
+                character = character_records.get(key)
+                if character is None:
+                    issues.append(f"出镜人物未登记或缺图:{ep}:{key}")
+                    continue
+                issues.extend(f"{ep}:{key}:{issue}" for issue in character_asset_issues.get(key, []))
+                if str(character.get("identity_status") or "") not in CONFIRMED_IDENTITY:
+                    partial_reasons.append(f"人物身份待核:{key}")
+            visible_scenes = record.get("visible_scenes") or []
+            if not isinstance(visible_scenes, list) or not visible_scenes:
+                issues.append(f"本集缺少有效场景清单或场景为空:{ep}")
+                visible_scenes = []
+            for scene_id_value in visible_scenes:
+                scene_id = str(scene_id_value)
+                if scene_id not in scenes_by_id:
+                    issues.append(f"场景缺少正式图片:{ep}:{scene_id}")
+                    continue
+                issues.extend(f"{ep}:{scene_id}:{issue}" for issue in scene_issues.get(scene_id, []))
+            if record.get("status") == "blocked":
+                issues.append(f"逐集盘点标记阻塞:{ep}")
+            if record.get("status") == "partial":
+                partial_reasons.append("逐集盘点标记部分完成")
+            issues.extend(appearance_issues_by_episode.get(ep, []))
+        else:
+            text_status = ""
+        actual = "blocked" if issues or claimed in {"blocked", "unscanned"} else (
+            "partial" if partial_reasons or claimed == "partial" else "complete"
+        )
+        if claimed == "complete" and actual != "complete":
+            issues.append(f"逐集状态虚报为 complete，实际为 {actual}:{ep}")
+            actual = "blocked"
+        if actual in {"complete", "partial"} and ep not in delivered:
+            issues.append(f"有效逐集结果未列入 delivered_episodes:{ep}")
+            actual = "blocked"
+        if actual in {"blocked", "unscanned"} and ep in delivered:
+            issues.append(f"阻塞/未扫描集被列为已交付:{ep}")
+            actual = "blocked"
+        derived[ep] = {"status": actual, "issues": issues, "partial_reasons": partial_reasons}
+
+    if delivered - set(hashes):
+        root_issues.append("delivered_episodes 含输入清单之外的集")
+    valid_delivered = [
+        ep for ep, result in derived.items()
+        if ep in delivered and result["status"] in {"complete", "partial"} and not result["issues"]
+    ]
+    all_complete = len(hashes) > 0 and len(valid_delivered) == len(hashes) and all(
+        derived.get(ep, {}).get("status") == "complete" for ep in hashes
+    )
+    if all_complete and not root_issues and not timing_warnings and run.get("delivery_status") == "complete":
+        status, exit_code = "passed", 0
+    elif allow_partial and valid_delivered and not root_issues:
+        status, exit_code = "partial_passed", 0
+    else:
+        status, exit_code = "blocked", 2
+    result = {
+        "status": status,
+        "source_episode_count": len(hashes),
+        "delivered_episodes": valid_delivered,
+        "blocked_episodes": [ep for ep, item in derived.items() if item["status"] == "blocked"],
+        "unscanned_episodes": [ep for ep, item in episode_status.items() if item == "unscanned"],
+        "person_image_count": sum(len(item.get("assets") or []) for item in characters),
+        "scene_image_count": len(scene_assets),
+        "root_issues": root_issues,
+        "warnings": timing_warnings,
+        "episode_results": derived,
+    }
+    return result, exit_code
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="验收原片提取的人物图、场景图、分集脚本和源证据")
+    parser.add_argument("source", type=Path, help="原始视频文件夹")
+    parser.add_argument("--output", type=Path, default=None, help="源目录内的提取结果目录，默认 原片提取/")
+    parser.add_argument("--partial", action="store_true", help="允许通过已完整产出的部分集，不把全剧标为完成")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    source = args.source.expanduser().resolve()
+    try:
+        output = resolve_output_path(source, args.output or source / "原片提取")
+    except OutputPathError as exc:
+        parser.error(str(exc))
+    result, exit_code = validate_source_extraction(source, output, args.partial)
+    print(json.dumps(result, ensure_ascii=False, indent=2 if args.json else None))
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

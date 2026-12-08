@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import concurrent.futures as futures
 import hashlib
 import ipaddress
 import json
@@ -93,6 +92,17 @@ def cache_matches(cached: dict[str, Any], source_sha: str, fingerprint: str) -> 
         and cached.get("fingerprint") == fingerprint
         and isinstance(cached.get("segments"), list)
     )
+
+
+def select_episode(requested: list[str] | None, available: set[str]) -> str:
+    if not requested:
+        raise ValueError("ASR必须明确指定一个--episode；禁止默认转写整剧")
+    if len(requested) != 1:
+        raise ValueError("每次ASR只处理一集；先完成当前集，再判断下一集是否仍缺音轨证据")
+    episode = requested[0]
+    if episode not in available:
+        raise ValueError(f"源清单中不存在指定集:{episode}")
+    return episode
 
 
 def atomic_json(path: Path, data: dict[str, Any]) -> None:
@@ -209,7 +219,7 @@ def main() -> int:
     parser.add_argument("source", type=Path)
     parser.add_argument("--manifest", type=Path, default=None)
     parser.add_argument("--cache", type=Path, default=None)
-    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--workers", type=int, default=1, help="本机 ASR 固定单路，其他值会被拒绝")
     parser.add_argument("--model", default="gemma4:12b")
     parser.add_argument("--ollama-host", default=os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434"))
     parser.add_argument("--ffmpeg", default="ffmpeg")
@@ -217,8 +227,15 @@ def main() -> int:
     parser.add_argument("--language", default="zh")
     parser.add_argument("--timeout", type=int, default=60, help="每集 ASR 硬超时秒数，最大 120 秒")
     parser.add_argument("--run-id", default=None)
-    parser.add_argument("--episode", action="append", default=None, help="只处理指定集，可重复传入")
+    parser.add_argument("--episode", action="append", default=None, help="必填；每次只处理一集，例如 e006")
     args = parser.parse_args()
+
+    if not args.episode:
+        parser.error("ASR必须明确指定--episode；默认提取流程不运行整剧转写")
+    if len(args.episode) != 1:
+        parser.error("每次ASR只允许一个--episode；禁止将整剧作为一个批次提交")
+    if args.workers != 1 or args.timeout < 1 or args.timeout > 120:
+        parser.error("ASR固定单路；timeout 必须为 1—120 秒")
 
     source = args.source.expanduser().resolve()
     manifest_path = (args.manifest or source / ".short-drama-cache" / "manifest.json").expanduser().resolve()
@@ -228,6 +245,21 @@ def main() -> int:
             path.relative_to(source)
         except ValueError:
             parser.error(f"manifest/ASR缓存必须位于源视频目录内: {path}")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        parser.error(f"源清单不存在或无法读取: {manifest_path}")
+    if manifest.get("status") != "ready":
+        parser.error(f"源清单未通过门禁: {manifest.get('status')}")
+    available = {
+        str(item.get("episode_key"))
+        for item in manifest.get("episodes", [])
+        if isinstance(item, dict) and item.get("status") == "ready" and item.get("episode_key")
+    }
+    try:
+        selected_episode = select_episode(args.episode, available)
+    except ValueError as exc:
+        parser.error(str(exc))
     if not shutil.which(args.ffmpeg):
         parser.error(f"找不到 ffmpeg 可执行文件: {args.ffmpeg}")
     if not shutil.which(args.curl):
@@ -237,22 +269,15 @@ def main() -> int:
         model_digest, ollama_version = get_local_model(host, args.model)
     except (ValueError, RuntimeError) as exc:
         parser.error(str(exc))
-    if args.workers < 1 or args.timeout < 1 or args.timeout > 120:
-        parser.error("workers 必须大于 0；ASR timeout 必须为 1—120 秒")
-
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("status") != "ready":
-        parser.error(f"源清单未通过门禁: {manifest.get('status')}")
     run_id = args.run_id or time.strftime("asr-%Y%m%d-%H%M%S")
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", run_id):
         parser.error("run-id 仅允许 1—96 位英文、数字、点、下划线和连字符")
-    selected = set(args.episode or [])
     jobs, skipped = [], []
     for item in manifest.get("episodes", []):
         if item.get("status") != "ready" or not item.get("episode_key") or not item.get("sha256"):
             continue
         key = str(item["episode_key"])
-        if selected and key not in selected:
+        if key != selected_episode:
             continue
         relative = PurePosixPath(str(item.get("relative_path", "")))
         if relative.is_absolute() or ".." in relative.parts:
@@ -292,7 +317,7 @@ def main() -> int:
         return 0
 
     cache_root.mkdir(parents=True, exist_ok=True)
-    worker_count = max(1, min(4, int(args.workers), len(jobs)))
+    worker_count = 1
     settings = {
         "cache_root": str(cache_root),
         "ffmpeg": shutil.which(args.ffmpeg),
@@ -306,15 +331,12 @@ def main() -> int:
     }
     started = time.perf_counter()
     completed, failed = [], []
-    with futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
-        future_map = {pool.submit(transcribe_one, job, settings): job for job in jobs}
-        for future in futures.as_completed(future_map):
-            job = future_map[future]
-            try:
-                result = future.result()
-                (completed if result["status"] == "ready" else failed).append(result)
-            except Exception as exc:
-                failed.append({"episode_key": job["episode_key"], "status": "failed", "error": str(exc)})
+    job = jobs[0]
+    try:
+        result = transcribe_one(job, settings)
+        (completed if result["status"] == "ready" else failed).append(result)
+    except Exception as exc:
+        failed.append({"episode_key": job["episode_key"], "status": "failed", "error": str(exc)})
     summary = {
         "status": "ready" if not failed else "blocked",
         "run_id": run_id,

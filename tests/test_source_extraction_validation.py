@@ -1,0 +1,216 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from validate_source_extraction import source_fingerprint, validate_source_extraction  # noqa: E402
+from build_input_manifest import source_manifest_fingerprint  # noqa: E402
+
+
+class SourceExtractionValidationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.base = Path(self.temp.name)
+        self.source = self.base / "source"
+        self.output = self.source / "原片提取"
+        self.output.mkdir(parents=True)
+        (self.source / ".short-drama-cache").mkdir()
+        self.source_hash = "a" * 64
+        self.write_json(self.source / ".short-drama-cache" / "manifest.json", {
+            "status": "ready",
+            "episodes": [{
+                "episode_key": "e001",
+                "relative_path": "第1集.mp4",
+                "sha256": self.source_hash,
+                "status": "ready",
+            }],
+            "source_manifest_sha256": source_manifest_fingerprint([{
+                "episode_key": "e001",
+                "sha256": self.source_hash,
+            }]),
+        })
+        self.person_path = "人物/人物_主角_站立_平静_第01集_00分01.0秒.png"
+        self.scene_path = "场景/场景_客厅_沙发与餐桌_第01集_00分01.0秒.png"
+        self.make_image(self.output / self.person_path)
+        self.make_image(self.output / self.scene_path)
+        self.write_json(self.output / "人物角色注册表.json", self.registry())
+        self.write_json(self.output / "run_manifest.json", self.run_manifest())
+        (self.output / "原片脚本").mkdir()
+        (self.output / "原片脚本" / "第01集.md").write_text("# 第01集\n原片文字与动作记录。", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    @staticmethod
+    def write_json(path: Path, value: dict) -> None:
+        path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+
+    @staticmethod
+    def make_image(path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (640, 640), (100, 120, 140)).save(path)
+
+    def asset(self, file: str, asset_type: str) -> dict:
+        row = {
+            "file": file,
+            "episode_key": "e001",
+            "source_sha256": self.source_hash,
+            "requested_seconds": 1.0,
+            "actual_pts_ticks": 30,
+            "time_base": "1/30",
+            "image_dimensions": [640, 640],
+            "manual_review": "pass",
+            "clarity": "pass",
+            "ocr_languages": ["zh-Hans"],
+            "ocr_text": [],
+        }
+        row["single_person" if asset_type == "person" else "scene_empty"] = True
+        return row
+
+    def registry(self) -> dict:
+        return {
+            "schema": 2,
+            "characters": [{
+                "name": "主角",
+                "identity_status": "confirmed",
+                "appearances": [{"episode_key": "e001", "time_seconds": 1.0}],
+                "assets": [self.person_path],
+                "asset_evidence": [self.asset(self.person_path, "person")],
+            }],
+            "scene_assets": [{
+                **self.asset(self.scene_path, "scene"),
+                "scene_id": "客厅",
+            }],
+            "episode_inventory": {
+                "e001": {
+                    "source_sha256": self.source_hash,
+                    "status": "complete",
+                    "visible_characters": ["主角"],
+                    "visible_scenes": ["客厅"],
+                    "script_file": "原片脚本/第01集.md",
+                    "text_status": "audio_human_verified",
+                }
+            },
+        }
+
+    def run_manifest(self) -> dict:
+        started = datetime.fromisoformat("2026-12-08T10:00:00+08:00")
+        events = []
+        for index, stage in enumerate(("input_manifest", "role_scene_coverage", "asset_extract_ocr", "script", "validation")):
+            stage_start = started + timedelta(seconds=index * 2)
+            events.append({
+                "stage": stage,
+                "started_at": stage_start.isoformat(),
+                "finished_at": (stage_start + timedelta(seconds=1)).isoformat(),
+                "wall_seconds": 1.0,
+            })
+        return {
+            "source_manifest_sha256": source_fingerprint({"e001": self.source_hash}),
+            "started_at": started.isoformat(),
+            "deadline_at": (started + timedelta(seconds=3600)).isoformat(),
+            "finished_at": (started + timedelta(seconds=20)).isoformat(),
+            "hard_limit_seconds": 3600,
+            "actual_elapsed_seconds": 20,
+            "stage_events": events,
+            "delivery_status": "complete",
+            "delivered_episodes": ["e001"],
+            "episode_status": {"e001": "complete"},
+        }
+
+    def test_complete_source_extraction_passes(self) -> None:
+        result, exit_code = validate_source_extraction(self.source, self.output)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["delivered_episodes"], ["e001"])
+
+    def test_missing_scene_image_blocks_episode(self) -> None:
+        (self.output / self.scene_path).unlink()
+        result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
+        self.assertEqual(exit_code, 2)
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn("e001", result["blocked_episodes"])
+
+    def test_visible_character_without_asset_blocks_episode(self) -> None:
+        registry = self.registry()
+        registry["episode_inventory"]["e001"]["visible_characters"].append("新人物")
+        self.write_json(self.output / "人物角色注册表.json", registry)
+        result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
+        self.assertEqual(exit_code, 2)
+        self.assertTrue(any("出镜人物未登记或缺图" in issue for issue in result["episode_results"]["e001"]["issues"]))
+
+    def test_registry_appearance_missing_from_episode_inventory_blocks(self) -> None:
+        registry = self.registry()
+        registry["characters"][0]["appearances"].append({"episode_key": "e001", "time_seconds": 2.0})
+        registry["episode_inventory"]["e001"]["visible_characters"] = []
+        self.write_json(self.output / "人物角色注册表.json", registry)
+        result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
+        self.assertEqual(exit_code, 2)
+        self.assertTrue(any("出镜清单不一致" in issue for issue in result["episode_results"]["e001"]["issues"]))
+
+    def test_stale_source_hash_blocks_episode(self) -> None:
+        registry = self.registry()
+        registry["characters"][0]["asset_evidence"][0]["source_sha256"] = "b" * 64
+        self.write_json(self.output / "人物角色注册表.json", registry)
+        result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
+        self.assertEqual(exit_code, 2)
+        self.assertTrue(any("当前源文件指纹" in issue for issue in result["episode_results"]["e001"]["issues"]))
+
+    def test_mismatched_input_manifest_fingerprint_blocks_run(self) -> None:
+        manifest_path = self.source / ".short-drama-cache" / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["source_manifest_sha256"] = "b" * 64
+        self.write_json(manifest_path, manifest)
+        result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
+        self.assertEqual(exit_code, 2)
+        self.assertTrue(any("输入清单缺少或未通过源指纹校验" in issue for issue in result["root_issues"]))
+
+    def test_caption_only_is_partial_and_needs_explicit_partial_acceptance(self) -> None:
+        registry = self.registry()
+        registry["episode_inventory"]["e001"]["status"] = "partial"
+        registry["episode_inventory"]["e001"]["text_status"] = "caption_text_only"
+        self.write_json(self.output / "人物角色注册表.json", registry)
+        run = self.run_manifest()
+        run["delivery_status"] = "partial"
+        run["episode_status"]["e001"] = "partial"
+        self.write_json(self.output / "run_manifest.json", run)
+        strict_result, strict_code = validate_source_extraction(self.source, self.output)
+        partial_result, partial_code = validate_source_extraction(self.source, self.output, allow_partial=True)
+        self.assertEqual(strict_code, 2)
+        self.assertEqual(strict_result["status"], "blocked")
+        self.assertEqual(partial_code, 0)
+        self.assertEqual(partial_result["status"], "partial_passed")
+
+    def test_deadline_overrun_can_only_be_accepted_as_partial(self) -> None:
+        run = self.run_manifest()
+        started = datetime.fromisoformat(run["started_at"])
+        run["finished_at"] = (started + timedelta(seconds=3601)).isoformat()
+        run["actual_elapsed_seconds"] = 3601
+        self.write_json(self.output / "run_manifest.json", run)
+        result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(result["status"], "partial_passed")
+        self.assertTrue(any("超过硬截止" in warning for warning in result["warnings"]))
+
+    def test_more_than_five_person_images_fails(self) -> None:
+        registry = self.registry()
+        for index in range(2, 7):
+            name = f"人物/人物_主角_动作{index}_平静_第01集_00分0{index}.0秒.png"
+            self.make_image(self.output / name)
+            registry["characters"][0]["assets"].append(name)
+            registry["characters"][0]["asset_evidence"].append(self.asset(name, "person"))
+        self.write_json(self.output / "人物角色注册表.json", registry)
+        result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
+        self.assertEqual(exit_code, 2)
+        self.assertTrue(any("1—5" in issue for issue in result["episode_results"]["e001"]["issues"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
