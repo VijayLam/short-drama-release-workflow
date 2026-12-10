@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 from pathlib import Path
 from PIL import Image
@@ -19,14 +21,46 @@ VALIDATOR = ROOT / "scripts" / "validate_delivery.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 import validate_delivery as validator  # noqa: E402
 from validate_delivery import (
+    DEFAULT_SCRIPT_CONTRACT,
     IMAGE_REF_RE,
     SHOT_HEAD_RE,
     normalize_script_contract,
+    read_docx_text,
     scope_registry_to_episode,
     validate_package_image_audit,
     validate_script_diversity,
     validate_source_evidence,
 )  # noqa: E402
+
+
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+
+def write_minimal_docx(path: Path, paragraphs: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document = ET.Element(f"{{{W_NS}}}document")
+    body = ET.SubElement(document, f"{{{W_NS}}}body")
+    for value in paragraphs:
+        paragraph = ET.SubElement(body, f"{{{W_NS}}}p")
+        run = ET.SubElement(paragraph, f"{{{W_NS}}}r")
+        text = ET.SubElement(run, f"{{{W_NS}}}t")
+        text.text = value
+    ET.SubElement(body, f"{{{W_NS}}}sectPr")
+    document_xml = ET.tostring(document, encoding="utf-8", xml_declaration=True)
+    content_types = b'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>'''
+    relationships = b'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>'''
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr("_rels/.rels", relationships)
+        archive.writestr("word/document.xml", document_xml)
 
 
 class RuntimeContractTests(unittest.TestCase):
@@ -49,13 +83,20 @@ class RuntimeContractTests(unittest.TestCase):
             "delivery_status": "partial",
             "packages": [
                 {
-                    "package": "01_矛盾款_第01集",
+                    "package": "01_输出款_第01集",
                     "episode": "1",
-                    "variant": "矛盾款",
+                    "variant": "输出款",
                     "artifact_id": "e001-test",
+                    "script": "03_第01集剧集脚本.docx",
                 }
             ],
         }
+
+    def test_docx_reader_preserves_paragraph_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            docx = Path(temp) / "script.docx"
+            write_minimal_docx(docx, ["标题", "镜头01｜0.0—3.0秒", "台词：先停。"])
+            self.assertEqual(read_docx_text(docx), "标题\n镜头01｜0.0—3.0秒\n台词：先停。")
 
     def test_image_reference_regex_matches_real_person_and_scene_png_names(self) -> None:
         person = "人物_蒋美云_指人_愤怒_第18集_00分06.0秒.png"
@@ -69,10 +110,10 @@ class RuntimeContractTests(unittest.TestCase):
     def test_partial_validation_requires_explicit_scope(self) -> None:
         manifest = self.partial_manifest()
         self.assertEqual(validate_source_evidence(Path("/tmp/output"), manifest, partial=True), [])
-        manifest["packages"][0]["variant"] = "引流款"
+        manifest["packages"][0]["variant"] = "爆款款"
         type_issues = validate_source_evidence(Path("/tmp/output"), manifest, partial=True)
-        self.assertTrue(any("只允许矛盾款或爆款款" in issue for issue in type_issues))
-        manifest["packages"][0]["variant"] = "矛盾款"
+        self.assertTrue(any("只允许输出款" in issue for issue in type_issues))
+        manifest["packages"][0]["variant"] = "输出款"
         manifest.pop("delivery_scope")
         issues = validate_source_evidence(Path("/tmp/output"), manifest, partial=True)
         self.assertTrue(any("delivery_scope=partial" in issue for issue in issues))
@@ -122,13 +163,12 @@ class RuntimeContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             packages = {
-                "01_矛盾款_第01集": {"episode": "e001", "script": "03_脚本/Seedance_一键复制.md"},
-                "02_爆款款_第01集": {"episode": "e001", "script": "03_脚本/Seedance_一键复制.md"},
+                "01_输出款_第01集": {"episode": "e001", "script": "03_第01集剧集脚本.docx"},
+                "02_输出款_第01集": {"episode": "e001", "script": "03_第01集剧集脚本.docx"},
             }
             for name in packages:
-                script = root/name/"03_脚本"/"Seedance_一键复制.md"
-                script.parent.mkdir(parents=True)
-                script.write_text(name, encoding="utf-8")
+                script = root/name/"03_第01集剧集脚本.docx"
+                write_minimal_docx(script, [name])
             issues = validate_script_diversity(root, packages)
             self.assertTrue(any("发行包数量超过1" in issue for issue in issues))
 
@@ -167,15 +207,14 @@ class RuntimeContractTests(unittest.TestCase):
             source = Path(temp) / "source"
             root = source / "二次创作发行"
             root.mkdir(parents=True)
-            package_names = ["01_爆款_第01集", "02_冲突_第02集"]
+            package_names = ["01_输出款_第01集", "02_输出款_第02集"]
             for package_name in package_names:
                 (root / package_name).mkdir()
-            (root / "00_人物素材库").mkdir()
             manifest = self.partial_manifest()
             manifest["source_manifest"]["source_root"] = str(source)
             manifest["packages"] = [
-                {"package": package_names[0], "episode": "e001", "variant": "爆款款", "artifact_id": "a1"},
-                {"package": package_names[1], "episode": "e002", "variant": "矛盾款", "artifact_id": "a2"},
+                {"package": package_names[0], "episode": "e001", "variant": "输出款", "artifact_id": "a1"},
+                {"package": package_names[1], "episode": "e002", "variant": "输出款", "artifact_id": "a2"},
             ]
             (root / "生成清单.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
             contact_dir = source / ".short-drama-cache" / "contact-sheets"
@@ -232,7 +271,7 @@ class RuntimeContractTests(unittest.TestCase):
             self.assertEqual(payload["status"], "partial_passed")
             self.assertEqual(payload["passed_packages"], [package_names[0]])
             self.assertEqual(payload["blocked_packages"], [package_names[1]])
-            self.assertFalse(any("00_人物素材库" in issue for issue in payload["root_issues"]))
+            self.assertFalse(payload["root_issues"])
 
     def test_script_contract_accepts_custom_duration_and_rejects_bad_split(self) -> None:
         contract, issues = normalize_script_contract({
@@ -254,30 +293,32 @@ class RuntimeContractTests(unittest.TestCase):
 
     def test_package_validator_uses_custom_script_duration(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
-            package = Path(temp) / "01_矛盾款_第01集"
+            package = Path(temp) / "01_输出款_第01集"
             people = package / "01_人物图片"
             scenes = package / "02_场景图片"
-            scripts = package / "03_脚本"
             people.mkdir(parents=True)
             scenes.mkdir()
-            scripts.mkdir()
             script = [
-                "# 45秒分段脚本",
+                "家人逼我带娃｜第01集｜输出款",
+                "▲预估时长：45秒｜画幅：9:16竖屏｜清晰度：720p以上",
+                "场景在场人物集合=无",
+                "当前行动人物=无",
+                "人物连续性：没有镜内人物。",
+                "开场承接：第一段从餐桌旁开始。",
                 "【一键复制开始】",
                 "人物：无出镜人物。台词、字幕、BGM、音效、尾帧、禁止项均按镜头标明。",
-                "第一段尾帧动作保持；第二段从上一段尾帧连续承接。",
-                "权力变化1；权力变化2；权力变化3；转折1；转折2；讨论问题；尾帧问题。",
+                "第一段尾帧动作保持；第二段从上一段尾帧连续承接。权力变化1；权力变化2；权力变化3；转折1；转折2；讨论问题；尾帧问题。",
             ]
             boundaries = [0, 5, 10, 15, 20, 26, 32, 38, 45]
             for index, (start, end) in enumerate(zip(boundaries, boundaries[1:]), 1):
                 script.extend([
-                    f"### 镜头{index}｜{start:.1f}—{end:.1f}秒",
+                    f"### 镜头{index:02d}｜{start:.1f}—{end:.1f}秒｜客厅｜镜内可见人物：无｜画外在场人物：无",
                     "动作：抬手后停住。神态：眼神转向门口。",
                     "台词：无对白；字幕：无字幕；BGM：无；音效：脚步声。",
                     "使用图片：无。场景图：无合格场景图，按文字场景生成。",
                 ])
             script.append("【一键复制结束】")
-            (scripts / "Seedance_一键复制.md").write_text("\n".join(script), encoding="utf-8")
+            write_minimal_docx(package / "03_第01集剧集脚本.docx", script)
             contract, issues = normalize_script_contract({
                 "script_contract": {
                     "total_duration_seconds": 45,
@@ -291,10 +332,51 @@ class RuntimeContractTests(unittest.TestCase):
             self.assertFalse(any("时间轴" in issue or "镜头数" in issue or "承接点" in issue for issue in package_issues), package_issues)
             self.assertTrue(any("缺少必需的无文字场景图" in issue for issue in package_issues))
 
+    def test_package_validator_reads_docx_from_episode_root(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            package = Path(temp) / "01_输出款_第01集"
+            (package / "01_人物图片").mkdir(parents=True)
+            scenes = package / "02_场景图片"
+            scenes.mkdir()
+            scene = scenes / "场景_客厅_餐桌与沙发_第01集_00分02.0秒.png"
+            Image.effect_noise((256, 256), 64).convert("RGB").save(scene)
+            paragraphs = [
+                "家人逼我带娃｜第01集｜输出款",
+                "▲预估时长：30秒｜画幅：9:16竖屏｜清晰度：720p以上",
+                "场景在场人物集合=无；当前行动人物=无。人物连续性：没有镜内人物。开场承接：客厅开场。",
+                "第一段｜0.0—15.0秒。第一段尾帧：桌边停住。第二段｜15.0—30.0秒：从上一段尾帧继续。",
+                "权力变化1；权力变化2；权力变化3；转折1；转折2；讨论问题；尾帧问题；禁止项。",
+                "【一键复制开始】",
+            ]
+            boundaries = [0, 5, 10, 15, 20, 25, 28, 29, 30]
+            for index, (start, end) in enumerate(zip(boundaries, boundaries[1:]), 1):
+                paragraphs.extend([
+                    f"### 镜头{index:02d}｜{start:.1f}—{end:.1f}秒｜客厅｜镜内可见人物：无｜画外在场人物：无",
+                    "动作：手抬起后停住。神态：视线转向桌面。",
+                    "台词：无对白；字幕：无字幕；BGM：轻音乐；音效：室内底噪。",
+                    f"使用图片：无。场景图：{scene.name}。",
+                ])
+            paragraphs.append("【一键复制结束】")
+            write_minimal_docx(package / "03_第01集剧集脚本.docx", paragraphs)
+            with patch.object(validator, "check_image", return_value=[]):
+                issues = validator.validate_package(package, None, set(), {}, {}, DEFAULT_SCRIPT_CONTRACT)
+            self.assertFalse(any("脚本" in issue or "镜头" in issue for issue in issues), issues)
+
+    def test_markdown_script_cannot_pass_the_word_delivery_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            package = Path(temp) / "01_输出款_第01集"
+            (package / "01_人物图片").mkdir(parents=True)
+            (package / "02_场景图片").mkdir()
+            (package / "03_脚本").mkdir()
+            (package / "03_脚本" / "Seedance_一键复制.md").write_text("旧脚本", encoding="utf-8")
+            issues = validator.validate_package(package, None, set(), {}, {}, DEFAULT_SCRIPT_CONTRACT)
+            self.assertTrue(any("Word脚本不存在" in issue for issue in issues))
+            self.assertTrue(any("不得输出Markdown" in issue for issue in issues))
+
     def test_partial_pass_returns_success_exit_code(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            (root / "01_矛盾款_第01集").mkdir()
+            (root / "01_输出款_第01集").mkdir()
             (root / "生成清单.json").write_text(
                 json.dumps(self.partial_manifest(), ensure_ascii=False), encoding="utf-8"
             )

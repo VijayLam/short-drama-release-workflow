@@ -6,6 +6,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import zipfile
+import xml.etree.ElementTree as ET
 
 from PIL import Image
 
@@ -13,6 +15,27 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from validate_source_extraction import source_fingerprint, validate_source_extraction  # noqa: E402
 from build_input_manifest import source_manifest_fingerprint  # noqa: E402
+
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+def write_minimal_docx(path: Path, paragraph: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document = ET.Element(f"{{{W_NS}}}document")
+    body = ET.SubElement(document, f"{{{W_NS}}}body")
+    para = ET.SubElement(body, f"{{{W_NS}}}p")
+    run = ET.SubElement(para, f"{{{W_NS}}}r")
+    text = ET.SubElement(run, f"{{{W_NS}}}t")
+    text.text = paragraph
+    ET.SubElement(body, f"{{{W_NS}}}sectPr")
+    document_xml = ET.tostring(document, encoding="utf-8", xml_declaration=True)
+    content_types = b'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'''
+    relationships = b'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'''
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr("_rels/.rels", relationships)
+        archive.writestr("word/document.xml", document_xml)
 
 
 class SourceExtractionValidationTests(unittest.TestCase):
@@ -37,18 +60,17 @@ class SourceExtractionValidationTests(unittest.TestCase):
                 "sha256": self.source_hash,
             }]),
         })
-        self.person_path = "人物/人物_主角_站立_平静_第01集_00分01.0秒.png"
-        self.scene_path = "场景/场景_客厅_沙发与餐桌_第01集_00分01.0秒.png"
+        self.package_name = "01_原片提取_第01集"
+        self.person_path = f"{self.package_name}/01_人物图片/人物_主角_站立_平静_第01集_00分01.0秒.png"
+        self.scene_path = f"{self.package_name}/02_场景图片/场景_客厅_沙发与餐桌_第01集_00分01.0秒.png"
         self.make_image(self.output / self.person_path)
         self.make_image(self.output / self.scene_path)
+        write_minimal_docx(
+            self.output / self.package_name / "03_第01集剧集脚本.docx",
+            "本集主角拒绝家人替她作决定，家人提出要求后，她拿出证据并要求当面说清，双方关系由争执转为僵持。",
+        )
         self.write_json(self.output / "人物角色注册表.json", self.registry())
         self.write_json(self.output / "run_manifest.json", self.run_manifest())
-        (self.output / "人物角色说明.md").write_text(
-            "# 人物角色说明\n女主：主角\n男主：本样例无男性主角。\n",
-            encoding="utf-8",
-        )
-        (self.output / "原片脚本").mkdir()
-        (self.output / "原片脚本" / "第01集.md").write_text("# 第01集\n原片文字与动作记录。", encoding="utf-8")
 
     def tearDown(self) -> None:
         self.temp.cleanup()
@@ -90,6 +112,7 @@ class SourceExtractionValidationTests(unittest.TestCase):
                 "narrative_role": "女主",
                 "appearances": [{"episode_key": "e001", "time_seconds": 1.0}],
                 "assets": [self.person_path],
+                "episode_assets": {"e001": [self.person_path]},
                 "asset_evidence": [self.asset(self.person_path, "person")],
             }],
             "lead_roles": {
@@ -133,7 +156,7 @@ class SourceExtractionValidationTests(unittest.TestCase):
                     "status": "complete",
                     "visible_characters": ["主角"],
                     "visible_scenes": ["客厅"],
-                    "script_file": "原片脚本/第01集.md",
+                    "script_file": "01_原片提取_第01集/03_第01集剧集脚本.docx",
                     "text_status": "audio_human_verified",
                 }
             },
@@ -194,7 +217,7 @@ class SourceExtractionValidationTests(unittest.TestCase):
 
     def test_person_filename_cannot_use_clothing_as_character_name(self) -> None:
         registry = self.registry()
-        generic = "人物/人物_灰衣女性_站立_平静_第01集_00分01.0秒.png"
+        generic = "01_原片提取_第01集/01_人物图片/人物_灰衣女性_站立_平静_第01集_00分01.0秒.png"
         self.make_image(self.output / generic)
         registry["characters"][0]["assets"] = [generic]
         evidence = registry["characters"][0]["asset_evidence"][0]
@@ -269,7 +292,7 @@ class SourceExtractionValidationTests(unittest.TestCase):
     def test_more_than_five_person_images_fails(self) -> None:
         registry = self.registry()
         for index in range(2, 7):
-            name = f"人物/人物_主角_动作{index}_平静_第01集_00分0{index}.0秒.png"
+            name = f"01_原片提取_第01集/01_人物图片/人物_主角_动作{index}_平静_第01集_00分0{index}.0秒.png"
             self.make_image(self.output / name)
             registry["characters"][0]["assets"].append(name)
             registry["characters"][0]["asset_evidence"].append(self.asset(name, "person"))

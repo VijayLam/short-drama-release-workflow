@@ -4,6 +4,7 @@ import tempfile
 import unittest
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -11,7 +12,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from validate_delivery import validate_character_library, validate_registry  # noqa: E402
+from validate_delivery import validate_character_library, validate_registry, validate_package  # noqa: E402
 
 
 class CharacterCoverageTests(unittest.TestCase):
@@ -24,16 +25,19 @@ class CharacterCoverageTests(unittest.TestCase):
         self.contact = self.source / ".short-drama-cache" / "contact-sheets"
         self.contact.mkdir(parents=True)
         Image.effect_noise((640, 640), 100).convert("RGB").save(self.contact / "e001.png")
-        self.library = self.output / "00_人物素材库"
-        self.library.mkdir()
+        self.package = self.output / "01_输出款_第01集"
+        self.people = self.package / "01_人物图片"
+        self.scenes = self.package / "02_场景图片"
+        self.people.mkdir(parents=True)
+        self.scenes.mkdir()
         self.assets = [
-            "人物_林梅_正面看镜头_平静_第01集_00分01.0秒.png",
-            "人物_林梅_全身站立_克制_第01集_00分02.0秒.png",
-            "人物_林梅_抬手指向门口_愤怒_第01集_00分03.0秒.png",
-            "人物_林梅_侧身灰外套_惊讶_第01集_00分04.0秒.png",
+            "01_输出款_第01集/01_人物图片/人物_林梅_正面看镜头_平静_第01集_00分01.0秒.png",
+            "01_输出款_第01集/01_人物图片/人物_林梅_全身站立_克制_第01集_00分02.0秒.png",
+            "01_输出款_第01集/01_人物图片/人物_林梅_抬手指向门口_愤怒_第01集_00分03.0秒.png",
+            "01_输出款_第01集/01_人物图片/人物_林梅_侧身灰外套_惊讶_第01集_00分04.0秒.png",
         ]
-        for name in self.assets:
-            Image.effect_noise((640, 640), 100).convert("RGB").save(self.library / name)
+        for relative in self.assets:
+            Image.effect_noise((640, 640), 100).convert("RGB").save(self.output / relative)
         self.registry = {
             "run_id": "test-run",
             "source_manifest_sha256": "source-hash",
@@ -176,26 +180,27 @@ class CharacterCoverageTests(unittest.TestCase):
         self.assertTrue(any("不同视觉覆盖项不能重复绑定同一截图" in issue for issue in issues))
 
     def test_duplicate_image_content_cannot_fake_visual_coverage(self) -> None:
-        (self.library / self.assets[1]).write_bytes((self.library / self.assets[0]).read_bytes())
+        (self.output / self.assets[1]).write_bytes((self.output / self.assets[0]).read_bytes())
         issues = validate_character_library(self.output, self.registry, {})
         self.assertTrue(any("内容重复" in issue for issue in issues))
 
-    def test_unregistered_library_image_blocks(self) -> None:
+    def test_unregistered_episode_person_image_blocks(self) -> None:
         Image.effect_noise((640, 640), 100).convert("RGB").save(
-            self.library / "人物_未登记角色_站立_平静_第01集_00分05.0秒.png"
+            self.people / "人物_未登记角色_站立_平静_第01集_00分05.0秒.png"
         )
-        issues = validate_character_library(self.output, self.registry, {})
-        self.assertTrue(any("未绑定角色或审核记录" in issue for issue in issues))
+        with patch("validate_delivery.check_image", return_value=[]):
+            issues = validate_package(self.package, None, {"林梅"}, {"林梅": "已确认"}, {}, None)
+        self.assertTrue(any("人物角色未登记" in issue for issue in issues))
 
-    def test_missing_library_file_blocks(self) -> None:
-        (self.library / self.assets[1]).unlink()
+    def test_missing_episode_person_file_blocks(self) -> None:
+        (self.output / self.assets[1]).unlink()
         issues = validate_character_library(self.output, self.registry, {})
-        self.assertTrue(any("素材库缺少图片" in issue for issue in issues))
+        self.assertTrue(any("登记的人物图不存在" in issue for issue in issues))
 
     def test_one_clear_asset_does_not_require_three_coverage_slots(self) -> None:
         keep = self.assets[0]
         for name in self.assets[1:]:
-            (self.library / name).unlink()
+            (self.output / name).unlink()
         character = self.registry["characters"]["林梅"]
         character["资产文件"] = [keep]
         character["资产数量"] = 1

@@ -21,22 +21,23 @@ class DeliveryFingerprintTests(unittest.TestCase):
             encoding="utf-8",
         )
         (self.root / "人物角色注册表.json").write_text('{"characters":{}}', encoding="utf-8")
-        (self.root / "00_人物素材库").mkdir()
-        (self.root / "00_人物素材库" / "人物_甲_站立_平静_第01集_00分01.0秒.png").write_bytes(b"asset-a")
-        (self.root / "01_矛盾款_第01集").mkdir()
-        (self.root / "01_矛盾款_第01集" / "script.md").write_text("脚本", encoding="utf-8")
+        package = self.root / "01_输出款_第01集"
+        (package / "01_人物图片").mkdir(parents=True)
+        (package / "02_场景图片").mkdir()
+        (package / "01_人物图片" / "人物_甲_站立_平静_第01集_00分01.0秒.png").write_bytes(b"asset-a")
+        (package / "03_第01集剧集脚本.docx").write_bytes(b"word-script")
 
     def tearDown(self) -> None:
         self.temp.cleanup()
 
-    def test_fingerprint_covers_registry_library_and_unlisted_assets(self) -> None:
+    def test_fingerprint_covers_registry_episode_assets_and_unlisted_files(self) -> None:
         before = compute(self.root)["fingerprint"]
         registry = self.root / "人物角色注册表.json"
         registry.write_text('{"characters":{"甲":{}}}', encoding="utf-8")
         self.assertNotEqual(before, compute(self.root)["fingerprint"])
 
         before = compute(self.root)["fingerprint"]
-        asset = next((self.root / "00_人物素材库").iterdir())
+        asset = next((self.root / "01_输出款_第01集" / "01_人物图片").iterdir())
         asset.write_bytes(b"asset-b")
         self.assertNotEqual(before, compute(self.root)["fingerprint"])
 

@@ -136,11 +136,12 @@ class FastPlanTests(unittest.TestCase):
     def test_delivery_fingerprint_ignores_macos_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "release"
-            package = root / "01_矛盾款_第01集" / "03_脚本"
-            package.mkdir(parents=True)
-            (package / "Seedance_一键复制.md").write_text("script", encoding="utf-8")
+            package = root / "01_输出款_第01集"
+            (package / "01_人物图片").mkdir(parents=True)
+            (package / "02_场景图片").mkdir()
+            (package / "03_第01集剧集脚本.docx").write_text("script", encoding="utf-8")
             first = compute(root)["fingerprint"]
-            (root / "01_矛盾款_第01集" / ".DS_Store").write_bytes(b"finder noise")
+            (package / ".DS_Store").write_bytes(b"finder noise")
             second = compute(root)["fingerprint"]
             self.assertEqual(first, second)
 

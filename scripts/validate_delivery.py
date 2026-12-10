@@ -13,10 +13,13 @@ import hashlib
 import json
 import math
 import re
+import zipfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageFilter, ImageStat
+from docx_text import read_docx_text
 
 REQUIRED = ["镜头", "人物", "台词", "字幕", "BGM", "音效", "尾帧", "禁止项"]
 FORBIDDEN = ("待补", "时间待定", "自行发挥", "见 Excel", "TODO", "字幕：字幕：", "第一帧")
@@ -295,8 +298,11 @@ def validate_source_evidence(
         package_names.append(name)
         if not item.get("episode") or not item.get("variant"):
             issues.append(f"package缺少episode或variant:{name}")
-        elif str(item.get("variant")) not in {"矛盾款", "爆款款"}:
-            issues.append(f"package类型只允许矛盾款或爆款款:{name}:{item.get('variant')}")
+        elif str(item.get("variant")) != "输出款":
+            issues.append(f"package类型只允许输出款:{name}:{item.get('variant')}")
+        episode_number = parse_episode_number(item.get("episode"))
+        if episode_number is not None and name != f"{episode_number:02d}_输出款_第{episode_number:02d}集":
+            issues.append(f"单集目录名必须按NN_输出款_第NN集格式:{name}")
         if not item.get("artifact_id"):
             issues.append(f"package缺少artifact_id:{name}")
     if len(package_names) != len(set(package_names)):
@@ -463,6 +469,7 @@ def validate_character_library(
     image_cache: dict[tuple[int, int, int], list[str]],
     check_unreferenced: bool = True,
 ) -> list[str]:
+    """Validate registered character reference images stored inside episode packages."""
     issues: list[str] = []
     chars = registry.get("characters", {})
     if isinstance(chars, list):
@@ -471,15 +478,12 @@ def validate_character_library(
     visible_roles = {
         normalize_role(str(role))
         for scan in scans.values() if isinstance(scan, dict)
-        for role in ((scan.get("source_person_audit") or {}).get("source_visible_characters", []) if isinstance(scan.get("source_person_audit"), dict) else [])
+        for role in ((scan.get("source_person_audit") or {}).get("source_visible_characters", [])
+                     if isinstance(scan.get("source_person_audit"), dict) else [])
     }
     if not visible_roles:
         return issues
-    library = root / "00_人物素材库"
-    if not library.is_dir():
-        return ["原片出镜人物缺少00_人物素材库"]
     role_records = {normalize_role(str(k)): v for k, v in chars.items()} if isinstance(chars, dict) else {}
-    referenced_files: set[str] = set()
     for role in sorted(visible_roles):
         record = role_records.get(role)
         if not isinstance(record, dict):
@@ -488,13 +492,10 @@ def validate_character_library(
         name = str(record.get("人物名") or role)
         assets = record.get("资产文件", record.get("assets", []))
         if not isinstance(assets, list) or not 1 <= len(assets) <= 5:
-            issues.append(f"角色{name}:人物素材库图片数量必须为1—5张")
+            issues.append(f"角色{name}:不同人物参考图数量必须为1—5张")
             continue
-        valid_asset_names = [asset for asset in assets if isinstance(asset, str)]
-        if len(valid_asset_names) != len(assets):
-            issues.append(f"角色{name}:人物素材清单含无效文件名")
-        if len(set(valid_asset_names)) != len(valid_asset_names):
-            issues.append(f"角色{name}:人物素材清单含重复图片")
+        if len(set(map(str, assets))) != len(assets):
+            issues.append(f"角色{name}:人物素材清单含重复路径")
         try:
             if int(record.get("资产数量", len(assets)) or 0) != len(assets):
                 issues.append(f"角色{name}:资产数量与资产文件清单不一致")
@@ -505,19 +506,30 @@ def validate_character_library(
             str(row.get("文件")): row
             for row in review_rows if isinstance(row, dict) and row.get("文件")
         } if isinstance(review_rows, list) else {}
-        for filename in assets:
-            if not isinstance(filename, str) or Path(filename).name != filename:
-                issues.append(f"角色{name}:人物图片文件名无效")
+        asset_hashes: dict[str, str] = {}
+        for relative in assets:
+            if not isinstance(relative, str) or Path(relative).is_absolute() or ".." in Path(relative).parts:
+                issues.append(f"角色{name}:人物图片相对路径无效:{relative}")
                 continue
-            image_path = library / filename
+            image_path = (root / relative).resolve()
+            try:
+                image_path.relative_to(root.resolve())
+            except ValueError:
+                issues.append(f"角色{name}:人物图片路径越出发行目录:{relative}")
+                continue
             if not image_path.is_file():
-                issues.append(f"角色{name}:素材库缺少图片:{filename}")
+                issues.append(f"角色{name}:登记的人物图不存在:{relative}")
                 continue
-            if not PERSON_NAME_RE.match(image_path.stem) or name not in image_path.name:
+            if image_path.parent.name != "01_人物图片":
+                issues.append(f"角色{name}:人物图必须位于对应集的01_人物图片目录:{relative}")
+                continue
+            filename = image_path.name
+            if not PERSON_NAME_RE.match(image_path.stem) or name not in filename:
                 issues.append(f"角色{name}:{filename}人物文件名或身份绑定错误")
-            review = reviews.get(filename)
+            review = reviews.get(relative) or reviews.get(filename)
             if not isinstance(review, dict) or any(
-                review.get(field) != "通过" for field in ("单人", "无可见文字", "清晰度", "身份一致性")
+                review.get(field) not in {"通过", "pass"}
+                for field in ("单人", "无可见文字", "清晰度", "身份一致性")
             ):
                 issues.append(f"角色{name}:{filename}缺少单人/无文字/清晰度/身份审核通过证据")
             if isinstance(review, dict):
@@ -536,55 +548,33 @@ def validate_character_library(
                     for language in ocr_languages
                 ):
                     issues.append(f"角色{name}:{filename}缺少中文OCR语言证据")
-            if not (review or {}).get("来源集数") or not (review or {}).get("时间码"):
-                issues.append(f"角色{name}:{filename}缺少来源集数或时间码")
+                if not (review.get("来源集数") or review.get("source_episode")) or not (review.get("时间码") or review.get("timestamp")):
+                    issues.append(f"角色{name}:{filename}缺少来源集数或时间码")
             issues.extend(f"{filename}:{issue}" for issue in check_image(image_path, image_cache))
-            referenced_files.add(filename)
+            asset_hashes[relative] = hashlib.sha256(image_path.read_bytes()).hexdigest()
         coverage = record.get("视觉覆盖")
-        if coverage is None:
-            continue
-        if not isinstance(coverage, dict):
-            issues.append(f"角色{name}:人物视觉覆盖必须为对象")
-            continue
-        core_slots = ("正脸表情", "全身或大半身", "动作或表情")
-        core_files: list[str] = []
-        for slot in core_slots:
-            filename = coverage.get(slot)
-            if filename is None:
-                continue
-            if filename not in assets:
-                issues.append(f"角色{name}:视觉覆盖项{slot}未绑定已验收图片")
-            elif isinstance(filename, str):
-                core_files.append(filename)
-        if len(core_files) > 1 and len(set(core_files)) != len(core_files):
-            issues.append(f"角色{name}:不同视觉覆盖项不能重复绑定同一截图")
-        core_hashes = {
-            hashlib.sha256((library / filename).read_bytes()).hexdigest()
-            for filename in core_files
-            if (library / filename).is_file()
-        }
-        if len(core_hashes) != len(core_files):
-            issues.append(f"角色{name}:不同视觉覆盖项不能引用内容重复的图片")
-        variants = coverage.get("不同服装场景", [])
-        if not isinstance(variants, list) or any(filename not in assets for filename in variants):
-            issues.append(f"角色{name}:不同服装/场景覆盖项引用错误")
-        elif any(filename in core_files for filename in variants):
-            issues.append(f"角色{name}:不同服装/场景参考必须是独立截图")
-        elif any(
-            (library / filename).is_file()
-            and hashlib.sha256((library / filename).read_bytes()).hexdigest() in core_hashes
-            for filename in variants
-        ):
-            issues.append(f"角色{name}:不同服装/场景参考不能与基础覆盖图片重复")
-    if check_unreferenced:
-        actual_files = {
-            path.name for path in library.iterdir()
-            if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
-        }
-        for filename in sorted(actual_files - referenced_files):
-            issues.append(f"人物素材库图片未绑定角色或审核记录:{filename}")
+        if coverage is not None:
+            if not isinstance(coverage, dict):
+                issues.append(f"角色{name}:人物视觉覆盖必须为对象")
+            else:
+                bound = [coverage.get(key) for key in ("正脸表情", "全身或大半身", "动作或表情") if coverage.get(key)]
+                if any(value not in assets for value in bound):
+                    issues.append(f"角色{name}:视觉覆盖项未绑定已验收图片")
+                if len(bound) != len(set(bound)):
+                    issues.append(f"角色{name}:不同视觉覆盖项不能重复绑定同一截图")
+                elif len({asset_hashes.get(value) for value in bound if value in asset_hashes}) != len(bound):
+                    issues.append(f"角色{name}:不同视觉覆盖项不能引用内容重复的图片")
+                variants = coverage.get("不同服装场景", [])
+                if not isinstance(variants, list) or any(value not in assets for value in variants):
+                    issues.append(f"角色{name}:不同服装/场景覆盖项引用错误")
+                elif len(variants) != len(set(variants)) or any(value in bound for value in variants):
+                    issues.append(f"角色{name}:不同服装/场景覆盖项必须引用独立图片")
+                elif any(
+                    value in asset_hashes and asset_hashes[value] in {asset_hashes.get(item) for item in bound}
+                    for value in variants
+                ):
+                    issues.append(f"角色{name}:不同服装/场景图片与基础覆盖图片内容重复")
     return issues
-
 
 def package_entries(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {
@@ -651,7 +641,9 @@ def validate_script_diversity(root: Path, expected: dict[str, dict[str, Any]]) -
     issues: list[str] = []
     by_episode: dict[str, list[tuple[str, str]]] = {}
     for package_name, item in expected.items():
-        script_rel = str(item.get("script") or "03_脚本/Seedance_一键复制.md")
+        episode_number = parse_episode_number(item.get("episode"))
+        default_script = f"03_第{episode_number or 1:02d}集剧集脚本.docx"
+        script_rel = str(item.get("script") or default_script)
         path = root / package_name / script_rel
         if not path.exists():
             continue
@@ -689,13 +681,26 @@ def validate_package(
     contract = contract or dict(DEFAULT_SCRIPT_CONTRACT)
     people = pkg / "01_人物图片"
     scenes = pkg / "02_场景图片"
-    scripts = pkg / "03_脚本"
-    if not people.is_dir() or not scenes.is_dir() or not scripts.is_dir():
+    if not people.is_dir() or not scenes.is_dir():
         return ["目录不完整"]
-    if expected and expected.get("script"):
-        expected_script = pkg / str(expected["script"])
-        if not expected_script.exists():
-            issues.append(f"生成清单声明脚本不存在:{expected_script.relative_to(pkg)}")
+    episode_number = parse_episode_number((expected or {}).get("episode"))
+    default_script = f"03_第{episode_number or 1:02d}集剧集脚本.docx"
+    script_rel = str((expected or {}).get("script") or default_script)
+    if expected and script_rel != default_script:
+        issues.append(f"脚本路径必须使用单集Word命名:{script_rel}")
+        script_rel = default_script
+    expected_script = pkg / script_rel
+    if expected_script.is_symlink():
+        issues.append(f"Word脚本不能是符号链接:{script_rel}")
+    if not expected_script.is_file():
+        issues.append(f"每集必需的Word脚本不存在:{script_rel}")
+    if pkg.is_dir():
+        visible_entries = {item.name for item in pkg.iterdir() if not item.name.startswith(".")}
+        required_entries = {"01_人物图片", "02_场景图片", expected_script.name}
+        if visible_entries != required_entries:
+            issues.append("单集文件夹必须只含人物图、场景图和Word脚本三项交付")
+    if (pkg / "03_脚本").exists() or list(pkg.glob("*.md")):
+        issues.append("每集脚本必须是文件夹根目录的DOCX，不得输出Markdown或旧03_脚本目录")
     person_files = sorted(p for p in people.iterdir() if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"})
     scene_files = sorted(p for p in scenes.iterdir() if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"})
     role_counts: dict[str, int] = {}
@@ -721,11 +726,22 @@ def validate_package(
             issues.append(f"{p.name}:疑似人物近景或泛化场景名")
         issues.extend(f"{p.name}:{x}" for x in check_image(p, image_cache))
     issues.extend(validate_package_image_audit(expected, person_files, scene_files))
-    scripts_files = sorted(scripts.glob("*.md"))
+    all_scripts = sorted(pkg.glob("03_第*集剧集脚本.docx"))
+    if any(script.is_symlink() for script in all_scripts):
+        issues.append("Word脚本不能是符号链接")
+    scripts_files = [script for script in all_scripts if script.is_file() and not script.is_symlink()]
     if len(scripts_files) != 1:
-        issues.append(f"脚本文件数量必须为1:{len(scripts_files)}")
+        issues.append(f"Word脚本文件数量必须为1:{len(scripts_files)}")
+    if expected_script.is_file() and expected_script not in scripts_files:
+        issues.append(f"脚本文件名与集数不匹配:{expected_script.name}")
     for script in scripts_files:
-        text = script.read_text(encoding="utf-8", errors="replace")
+        try:
+            text = read_docx_text(script)
+        except (OSError, KeyError, ValueError, zipfile.BadZipFile, ET.ParseError):
+            issues.append(f"Word脚本无法读取:{script.name}")
+            continue
+        if not text.strip():
+            issues.append(f"Word脚本内容为空:{script.name}")
         if not scene_files:
             issues.append(f"{script.name}:缺少必需的无文字场景图")
         for token in REQUIRED:

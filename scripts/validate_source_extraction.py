@@ -10,11 +10,14 @@ import json
 import math
 from pathlib import Path, PurePosixPath
 import re
+import zipfile
+import xml.etree.ElementTree as ET
 from typing import Any
 
 from PIL import Image
 
 from path_guard import OutputPathError, resolve_output_path
+from docx_text import read_docx_text
 
 TEXT_STATES = {
     "audio_human_verified",
@@ -90,9 +93,9 @@ def validate_asset(
     target = safe_file(root, filename)
     if target is None:
         return None, [f"资产路径无效或文件不存在:{filename}"]
-    expected_dir = "人物" if asset_type == "person" else "场景"
-    if PurePosixPath(filename).parts[0] != expected_dir:
-        issues.append(f"资产不在{expected_dir}/目录:{filename}")
+    expected_dir = "01_人物图片" if asset_type == "person" else "02_场景图片"
+    if len(PurePosixPath(filename).parts) < 3 or PurePosixPath(filename).parts[-2] != expected_dir:
+        issues.append(f"资产必须位于单集包的{expected_dir}/目录:{filename}")
     filename_parts = PurePosixPath(filename).stem.split("_")
     if asset_type == "person":
         has_episode_time = re.search(r"第\d+集_00分\d{2}\.\d秒", PurePosixPath(filename).stem) is not None
@@ -154,13 +157,6 @@ def validate_lead_roles(
     characters: dict[str, dict[str, Any]],
 ) -> list[str]:
     issues: list[str] = []
-    role_doc = safe_file(root, "人物角色说明.md")
-    if role_doc is None or role_doc.stat().st_size == 0:
-        return ["缺少非空人物角色说明.md"]
-    role_doc_text = role_doc.read_text(encoding="utf-8", errors="replace")
-    for name, character in characters.items():
-        if character.get("name_status") == "confirmed" and name not in role_doc_text:
-            issues.append(f"人物角色说明.md 未列出已确认姓名:{name}")
     lead_roles = registry.get("lead_roles")
     if not isinstance(lead_roles, dict):
         return ["人物角色注册表缺少女主/男主映射 lead_roles"]
@@ -204,8 +200,6 @@ def validate_lead_roles(
             continue
         if not str(item.get("narrative_evidence") or "").strip():
             issues.append(f"{role_name}{name}缺少剧情主线依据，不能仅凭亲属关系定主角")
-        if name not in role_doc_text or role_name not in role_doc_text:
-            issues.append(f"人物角色说明.md 未列出{role_name}姓名:{name}")
         character = characters.get(name)
         if character is None:
             issues.append(f"{role_name}没有对应的同名角色档案:{name}")
@@ -301,6 +295,7 @@ def validate_source_extraction(source: Path, output: Path, allow_partial: bool =
 
     character_records: dict[str, dict[str, Any]] = {}
     character_asset_issues: dict[str, list[str]] = {}
+    character_asset_hashes: dict[str, set[str]] = {}
     appearance_issues_by_episode: dict[str, list[str]] = {}
     for character in characters:
         label = str(character.get("name") or character.get("temporary_label") or "").strip()
@@ -358,6 +353,9 @@ def validate_source_extraction(source: Path, output: Path, allow_partial: bool =
             expected_name = f"候选{candidate_id}" if candidate_id else label
             _, item_issues = validate_asset(output, hashes, item, "person", expected_name)
             issues.extend(item_issues)
+            target = safe_file(output, filename)
+            if target is not None:
+                character_asset_hashes.setdefault(label, set()).add(hashlib.sha256(target.read_bytes()).hexdigest())
         character_asset_issues[label] = issues
 
     root_issues.extend(validate_lead_roles(output, hashes, registry, character_records))
@@ -404,7 +402,34 @@ def validate_source_extraction(source: Path, output: Path, allow_partial: bool =
                 issues.append(f"逐集盘点状态无效:{ep}")
             script_file = safe_file(output, record.get("script_file"))
             if script_file is None or script_file.stat().st_size == 0:
-                issues.append(f"原片脚本文件缺失或为空:{ep}")
+                issues.append(f"Word脚本文件缺失或为空:{ep}")
+            try:
+                episode_number = int(ep.lstrip("eE"))
+            except ValueError:
+                episode_number = 0
+            package_name = f"{episode_number:02d}_原片提取_第{episode_number:02d}集"
+            package = output / package_name
+            expected_script = f"{package_name}/03_第{episode_number:02d}集剧集脚本.docx"
+            if str(record.get("script_file") or "") != expected_script:
+                issues.append(f"单集脚本路径或命名不符合合同:{ep}:{record.get('script_file')}")
+            for folder in ("01_人物图片", "02_场景图片"):
+                if not (package / folder).is_dir():
+                    issues.append(f"单集交付缺少目录:{ep}:{folder}")
+            if package.is_dir():
+                visible_entries = {item.name for item in package.iterdir() if not item.name.startswith(".")}
+                expected_entries = {"01_人物图片", "02_场景图片", Path(expected_script).name}
+                if visible_entries != expected_entries:
+                    issues.append(f"单集文件夹必须只含人物图、场景图和Word脚本:{ep}")
+            if script_file is not None:
+                try:
+                    script_text = read_docx_text(script_file)
+                    paragraphs = [line.strip() for line in script_text.splitlines() if line.strip()]
+                    if not paragraphs:
+                        issues.append(f"Word脚本内容为空:{ep}")
+                    elif len(paragraphs) != 1:
+                        issues.append(f"原片剧情概述必须为一段话:{ep}")
+                except (OSError, KeyError, ValueError, zipfile.BadZipFile, ET.ParseError):
+                    issues.append(f"Word脚本损坏或无法读取:{ep}")
             text_status = str(record.get("text_status") or "")
             if text_status not in TEXT_STATES:
                 issues.append(f"原片文字证据状态无效:{ep}")
@@ -417,6 +442,18 @@ def validate_source_extraction(source: Path, output: Path, allow_partial: bool =
                 if character is None:
                     issues.append(f"出镜人物未登记或缺图:{ep}:{key}")
                     continue
+                episode_assets = character.get("episode_assets", {})
+                episode_assets = episode_assets.get(ep, episode_assets.get(ep.lstrip("e"), [])) if isinstance(episode_assets, dict) else []
+                if not isinstance(episode_assets, list) or not episode_assets:
+                    issues.append(f"本集人物图片缺失:{ep}:{key}")
+                else:
+                    known_hashes = character_asset_hashes.get(key, set())
+                    for relative in episode_assets:
+                        target = safe_file(output, relative)
+                        if not str(relative).startswith(f"{package_name}/01_人物图片/"):
+                            issues.append(f"本集人物图片未放入对应单集目录:{ep}:{relative}")
+                        elif target is None or hashlib.sha256(target.read_bytes()).hexdigest() not in known_hashes:
+                            issues.append(f"本集复用人物图片不存在或内容不匹配已验收源图:{ep}:{relative}")
                 issues.extend(f"{ep}:{key}:{issue}" for issue in character_asset_issues.get(key, []))
                 if str(character.get("identity_status") or "") not in CONFIRMED_IDENTITY:
                     partial_reasons.append(f"人物身份待核:{key}")
@@ -429,6 +466,9 @@ def validate_source_extraction(source: Path, output: Path, allow_partial: bool =
                 if scene_id not in scenes_by_id:
                     issues.append(f"场景缺少正式图片:{ep}:{scene_id}")
                     continue
+                scene_file = str(scenes_by_id[scene_id].get("file") or "")
+                if not scene_file.startswith(f"{package_name}/02_场景图片/"):
+                    issues.append(f"本集场景图片未放入对应单集目录:{ep}:{scene_file}")
                 issues.extend(f"{ep}:{scene_id}:{issue}" for issue in scene_issues.get(scene_id, []))
             if record.get("status") == "blocked":
                 issues.append(f"逐集盘点标记阻塞:{ep}")
