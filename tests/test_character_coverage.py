@@ -13,6 +13,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from validate_delivery import validate_character_library, validate_registry, validate_package  # noqa: E402
+from workflow_state import state_dir  # noqa: E402
 
 
 class CharacterCoverageTests(unittest.TestCase):
@@ -22,6 +23,8 @@ class CharacterCoverageTests(unittest.TestCase):
         self.source = self.base / "source"
         self.output = self.source / "二次创作发行"
         self.output.mkdir(parents=True)
+        self.state = state_dir(self.output)
+        self.state.mkdir(parents=True)
         self.contact = self.source / ".short-drama-cache" / "contact-sheets"
         self.contact.mkdir(parents=True)
         Image.effect_noise((640, 640), 100).convert("RGB").save(self.contact / "e001.png")
@@ -53,7 +56,7 @@ class CharacterCoverageTests(unittest.TestCase):
         self.temp.cleanup()
 
     def write_registry(self) -> None:
-        (self.output / "人物角色注册表.json").write_text(
+        (self.state / "人物角色注册表.json").write_text(
             json.dumps(self.registry, ensure_ascii=False), encoding="utf-8"
         )
 

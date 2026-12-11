@@ -14,9 +14,10 @@ from pathlib import Path
 from typing import Any
 
 from path_guard import OutputPathError, resolve_output_path
+from workflow_state import migrate_legacy_state, state_file
 
 DEFAULTS = {
-    "skill_version": "2026.12-output-per-episode-gate-v14",
+    "skill_version": "2026.12-output-per-episode-gate-v15",
     "image_rule_version": "2026.12-per-episode-assets-no-library-v8",
     "script_template_version": "2026.12-docx-output-prompt-v3",
     "analysis_model_version": "vision-caption-ocr-v1-optional-ollama-asr",
@@ -52,10 +53,29 @@ def build_plan(
     include_asr: bool = False,
 ) -> dict[str, Any]:
     started = time.perf_counter()
+    legacy_conflicts = migrate_legacy_state(output)
+    if legacy_conflicts:
+        return {
+            "schema": 1,
+            "source": str(source),
+            "output": str(output),
+            "mode": "blocked",
+            "reason": "legacy_state_conflict",
+            "conflicts": legacy_conflicts,
+            "changed_episodes": [],
+            "stages": [],
+            "asr_requested": include_asr,
+            "versions": versions,
+            "config_fingerprint": config_fingerprint(versions),
+            "cache_episodes": 0,
+            "previous_episodes": 0,
+            "elapsed_seconds": round(time.perf_counter() - started, 4),
+            "model_calls_allowed": False,
+        }
     cache_manifest = read_json(cache / "manifest.json")
-    generation = read_json(output / "生成清单.json")
-    run_manifest = read_json(output / "run_manifest.json")
-    previous_source = read_json(output / "source_manifest.json")
+    generation = read_json(state_file(output, "生成清单.json"))
+    run_manifest = read_json(state_file(output, "run_manifest.json"))
+    previous_source = read_json(state_file(output, "source_manifest.json"))
     current_hashes = episode_hashes(cache_manifest)
     previous_hashes = episode_hashes(previous_source)
     changed = sorted(

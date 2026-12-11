@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,6 +13,7 @@ from path_guard import OutputPathError, resolve_output_path  # noqa: E402
 from plan_run import DEFAULTS, build_plan  # noqa: E402
 from delivery_fingerprint import compute  # noqa: E402
 from build_input_manifest import source_manifest_fingerprint  # noqa: E402
+from workflow_state import state_dir, state_file  # noqa: E402
 
 
 class FastPlanTests(unittest.TestCase):
@@ -41,6 +43,7 @@ class FastPlanTests(unittest.TestCase):
         output = root / "二次创作发行"
         cache.mkdir(parents=True)
         output.mkdir(parents=True)
+        state_dir(output).mkdir(parents=True)
         manifest = {
             "schema": 2,
             "status": "ready",
@@ -50,8 +53,8 @@ class FastPlanTests(unittest.TestCase):
             ],
         }
         (cache / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-        (output / "source_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-        (output / "生成清单.json").write_text(
+        state_file(output, "source_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        state_file(output, "生成清单.json").write_text(
             json.dumps(
                 {
                     "status": output_status,
@@ -64,7 +67,7 @@ class FastPlanTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        (output / "run_manifest.json").write_text(
+        state_file(output, "run_manifest.json").write_text(
             json.dumps({"status": output_status}),
             encoding="utf-8",
         )
@@ -77,6 +80,37 @@ class FastPlanTests(unittest.TestCase):
             self.assertEqual(plan["mode"], "noop")
             self.assertEqual(plan["changed_episodes"], [])
             self.assertFalse(plan["model_calls_allowed"])
+
+    def test_legacy_visible_workflow_state_moves_to_hidden_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            output = root / "二次创作发行"
+            self.write_state(root, {"e001": "a"})
+            (output / "01_输出款_第01集").mkdir()
+            state = state_dir(output)
+            for name in ("source_manifest.json", "生成清单.json", "run_manifest.json"):
+                shutil.move(str(state / name), str(output / name))
+            state.rmdir()
+            plan = build_plan(root, root / ".short-drama-cache", output, DEFAULTS)
+            self.assertEqual(plan["mode"], "noop")
+            self.assertTrue(state_file(output, "run_manifest.json").is_file())
+            self.assertTrue(state_file(output, "生成清单.json").is_file())
+            self.assertEqual(
+                {p.name for p in output.iterdir() if not p.name.startswith(".")},
+                {"01_输出款_第01集"},
+            )
+
+    def test_legacy_state_conflict_blocks_without_overwriting(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            output = root / "二次创作发行"
+            self.write_state(root, {"e001": "a"})
+            legacy = output / "run_manifest.json"
+            legacy.write_text('{"status":"legacy"}', encoding="utf-8")
+            plan = build_plan(root, root / ".short-drama-cache", output, DEFAULTS)
+            self.assertEqual(plan["mode"], "blocked")
+            self.assertEqual(plan["reason"], "legacy_state_conflict")
+            self.assertEqual(json.loads(legacy.read_text(encoding="utf-8")), {"status": "legacy"})
 
     def test_changed_episode_is_incremental(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -123,10 +157,10 @@ class FastPlanTests(unittest.TestCase):
             root = Path(temp)
             self.write_state(root, {"e001": "a", "e002": "b"})
             generation = json.loads(
-                (root / "二次创作发行" / "生成清单.json").read_text()
+                state_file(root / "二次创作发行", "生成清单.json").read_text()
             )
             generation.pop("delivery_fingerprint")
-            (root / "二次创作发行" / "生成清单.json").write_text(
+            state_file(root / "二次创作发行", "生成清单.json").write_text(
                 json.dumps(generation), encoding="utf-8"
             )
             plan = build_plan(root, root / ".short-drama-cache", root / "二次创作发行", DEFAULTS)

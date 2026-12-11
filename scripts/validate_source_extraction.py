@@ -18,6 +18,7 @@ from PIL import Image
 
 from path_guard import OutputPathError, resolve_output_path
 from docx_text import read_docx_text
+from workflow_state import state_file, validate_image_directory, validate_visible_delivery_root
 
 TEXT_STATES = {
     "audio_human_verified",
@@ -263,8 +264,8 @@ def validate_source_extraction(source: Path, output: Path, allow_partial: bool =
     source = source.resolve()
     root_issues: list[str] = []
     cache_manifest = read_json(source / ".short-drama-cache" / "manifest.json")
-    run = read_json(output / "run_manifest.json")
-    registry = read_json(output / "人物角色注册表.json")
+    run = read_json(state_file(output, "run_manifest.json"))
+    registry = read_json(state_file(output, "人物角色注册表.json"))
     hashes = input_hashes(cache_manifest)
     if cache_manifest.get("status") != "ready" or not hashes:
         root_issues.append("当前源目录缺少 ready 的输入清单")
@@ -385,6 +386,12 @@ def validate_source_extraction(source: Path, output: Path, allow_partial: bool =
     if run.get("delivery_status") == "complete" and any(value != "complete" for value in episode_status.values()):
         root_issues.append("delivery_status=complete 与逐集 partial/blocked/unscanned 状态冲突")
     delivered = {episode_key(value) for value in run.get("delivered_episodes", [])}
+    expected_packages = {
+        f"{int(ep.lstrip('eE')):02d}_原片提取_第{int(ep.lstrip('eE')):02d}集"
+        for ep in delivered
+        if ep.lstrip("eE").isdigit()
+    }
+    root_issues.extend(validate_visible_delivery_root(output, expected_packages))
     derived: dict[str, dict[str, Any]] = {}
     for ep, claimed in episode_status.items():
         if claimed not in {"complete", "partial", "blocked", "unscanned"}:
@@ -416,10 +423,12 @@ def validate_source_extraction(source: Path, output: Path, allow_partial: bool =
                 if not (package / folder).is_dir():
                     issues.append(f"单集交付缺少目录:{ep}:{folder}")
             if package.is_dir():
-                visible_entries = {item.name for item in package.iterdir() if not item.name.startswith(".")}
+                visible_entries = {item.name for item in package.iterdir() if item.name != ".DS_Store"}
                 expected_entries = {"01_人物图片", "02_场景图片", Path(expected_script).name}
                 if visible_entries != expected_entries:
                     issues.append(f"单集文件夹必须只含人物图、场景图和Word脚本:{ep}")
+                for folder in ("01_人物图片", "02_场景图片"):
+                    issues.extend(validate_image_directory(package / folder))
             if script_file is not None:
                 try:
                     script_text = read_docx_text(script_file)

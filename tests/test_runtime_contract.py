@@ -20,6 +20,7 @@ MANIFEST = ROOT / "scripts" / "build_input_manifest.py"
 VALIDATOR = ROOT / "scripts" / "validate_delivery.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 import validate_delivery as validator  # noqa: E402
+from workflow_state import state_dir  # noqa: E402
 from validate_delivery import (
     DEFAULT_SCRIPT_CONTRACT,
     IMAGE_REF_RE,
@@ -207,6 +208,8 @@ class RuntimeContractTests(unittest.TestCase):
             source = Path(temp) / "source"
             root = source / "二次创作发行"
             root.mkdir(parents=True)
+            state = state_dir(root)
+            state.mkdir(parents=True)
             package_names = ["01_输出款_第01集", "02_输出款_第02集"]
             for package_name in package_names:
                 (root / package_name).mkdir()
@@ -216,7 +219,7 @@ class RuntimeContractTests(unittest.TestCase):
                 {"package": package_names[0], "episode": "e001", "variant": "输出款", "artifact_id": "a1"},
                 {"package": package_names[1], "episode": "e002", "variant": "输出款", "artifact_id": "a2"},
             ]
-            (root / "生成清单.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            (state / "生成清单.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
             contact_dir = source / ".short-drama-cache" / "contact-sheets"
             contact_dir.mkdir(parents=True)
             for number in (1, 2):
@@ -256,7 +259,7 @@ class RuntimeContractTests(unittest.TestCase):
                 },
                 "characters": {},
             }
-            (root / "人物角色注册表.json").write_text(json.dumps(registry), encoding="utf-8")
+            (state / "人物角色注册表.json").write_text(json.dumps(registry), encoding="utf-8")
 
             stdout = io.StringIO()
             with (
@@ -377,10 +380,12 @@ class RuntimeContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "01_输出款_第01集").mkdir()
-            (root / "生成清单.json").write_text(
+            state = state_dir(root)
+            state.mkdir(parents=True)
+            (state / "生成清单.json").write_text(
                 json.dumps(self.partial_manifest(), ensure_ascii=False), encoding="utf-8"
             )
-            (root / "人物角色注册表.json").write_text(
+            (state / "人物角色注册表.json").write_text(
                 json.dumps({
                     "run_id": "test-run",
                     "source_manifest_sha256": "source-hash",

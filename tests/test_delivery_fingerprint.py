@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from delivery_fingerprint import compute  # noqa: E402
+from workflow_state import state_dir, state_file  # noqa: E402
 
 
 class DeliveryFingerprintTests(unittest.TestCase):
@@ -16,11 +17,13 @@ class DeliveryFingerprintTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name) / "delivery"
         self.root.mkdir()
-        (self.root / "生成清单.json").write_text(
+        self.state = state_dir(self.root)
+        self.state.mkdir(parents=True)
+        state_file(self.root, "生成清单.json").write_text(
             json.dumps({"packages": [], "delivery_fingerprint": None}, ensure_ascii=False),
             encoding="utf-8",
         )
-        (self.root / "人物角色注册表.json").write_text('{"characters":{}}', encoding="utf-8")
+        state_file(self.root, "人物角色注册表.json").write_text('{"characters":{}}', encoding="utf-8")
         package = self.root / "01_输出款_第01集"
         (package / "01_人物图片").mkdir(parents=True)
         (package / "02_场景图片").mkdir()
@@ -30,11 +33,11 @@ class DeliveryFingerprintTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
-    def test_fingerprint_covers_registry_episode_assets_and_unlisted_files(self) -> None:
+    def test_fingerprint_covers_formal_assets_and_unlisted_files_but_skips_hidden_state(self) -> None:
         before = compute(self.root)["fingerprint"]
-        registry = self.root / "人物角色注册表.json"
+        registry = state_file(self.root, "人物角色注册表.json")
         registry.write_text('{"characters":{"甲":{}}}', encoding="utf-8")
-        self.assertNotEqual(before, compute(self.root)["fingerprint"])
+        self.assertEqual(before, compute(self.root)["fingerprint"])
 
         before = compute(self.root)["fingerprint"]
         asset = next((self.root / "01_输出款_第01集" / "01_人物图片").iterdir())
@@ -47,7 +50,7 @@ class DeliveryFingerprintTests(unittest.TestCase):
 
     def test_fingerprint_is_stable_after_its_value_is_written(self) -> None:
         expected = compute(self.root)["fingerprint"]
-        manifest_path = self.root / "生成清单.json"
+        manifest_path = state_file(self.root, "生成清单.json")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         manifest["delivery_fingerprint"] = expected
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")

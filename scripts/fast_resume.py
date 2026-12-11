@@ -14,6 +14,7 @@ from pathlib import Path
 
 from delivery_fingerprint import compute
 from plan_run import DEFAULTS, build_plan
+from workflow_state import state_file
 
 
 def main() -> int:
@@ -30,7 +31,7 @@ def main() -> int:
     result = {"mode": plan["mode"], "reason": plan["reason"], "changed_episodes": plan["changed_episodes"], "elapsed_seconds": plan["elapsed_seconds"]}
     if plan["mode"] in {"noop", "verify_required"}:
         fingerprint = compute(output)
-        expected = json.loads((output / "生成清单.json").read_text(encoding="utf-8")).get("delivery_fingerprint")
+        expected = json.loads(state_file(output, "生成清单.json").read_text(encoding="utf-8")).get("delivery_fingerprint")
         result["delivery_fingerprint"] = fingerprint["fingerprint"]
         result["delivery_fingerprint_status"] = "matched" if expected and expected == fingerprint["fingerprint"] else "missing_or_mismatched"
         if expected and expected != fingerprint["fingerprint"]:

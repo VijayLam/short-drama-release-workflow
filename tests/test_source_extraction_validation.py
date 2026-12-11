@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from validate_source_extraction import source_fingerprint, validate_source_extraction  # noqa: E402
 from build_input_manifest import source_manifest_fingerprint  # noqa: E402
+from workflow_state import state_dir  # noqa: E402
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
@@ -45,6 +46,8 @@ class SourceExtractionValidationTests(unittest.TestCase):
         self.source = self.base / "source"
         self.output = self.source / "原片提取"
         self.output.mkdir(parents=True)
+        self.state = state_dir(self.output)
+        self.state.mkdir(parents=True)
         (self.source / ".short-drama-cache").mkdir()
         self.source_hash = "a" * 64
         self.write_json(self.source / ".short-drama-cache" / "manifest.json", {
@@ -69,8 +72,8 @@ class SourceExtractionValidationTests(unittest.TestCase):
             self.output / self.package_name / "03_第01集剧集脚本.docx",
             "本集主角拒绝家人替她作决定，家人提出要求后，她拿出证据并要求当面说清，双方关系由争执转为僵持。",
         )
-        self.write_json(self.output / "人物角色注册表.json", self.registry())
-        self.write_json(self.output / "run_manifest.json", self.run_manifest())
+        self.write_json(self.state / "人物角色注册表.json", self.registry())
+        self.write_json(self.state / "run_manifest.json", self.run_manifest())
 
     def tearDown(self) -> None:
         self.temp.cleanup()
@@ -191,6 +194,33 @@ class SourceExtractionValidationTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertEqual(result["status"], "passed")
         self.assertEqual(result["delivered_episodes"], ["e001"])
+        visible = {item.name for item in self.output.iterdir() if not item.name.startswith(".")}
+        self.assertEqual(visible, {self.package_name})
+
+    def test_visible_root_file_is_rejected(self) -> None:
+        (self.output / "处理说明.md").write_text("额外可见文件", encoding="utf-8")
+        result, exit_code = validate_source_extraction(self.source, self.output)
+        self.assertEqual(exit_code, 2)
+        self.assertTrue(any("只允许普通逐集文件夹" in issue for issue in result["root_issues"]))
+
+    def test_visible_root_non_episode_directory_is_rejected(self) -> None:
+        (self.output / "附加说明").mkdir()
+        result, exit_code = validate_source_extraction(self.source, self.output)
+        self.assertEqual(exit_code, 2)
+        self.assertTrue(any("只允许逐集文件夹" in issue for issue in result["root_issues"]))
+
+    def test_extra_non_image_inside_person_folder_is_rejected(self) -> None:
+        extra = self.output / self.package_name / "01_人物图片" / "备注.txt"
+        extra.write_text("额外文件", encoding="utf-8")
+        result, exit_code = validate_source_extraction(self.source, self.output)
+        self.assertEqual(exit_code, 2)
+        self.assertTrue(any("图片目录只允许图片文件" in issue for issue in result["episode_results"]["e001"]["issues"]))
+
+    def test_hidden_package_extra_is_rejected(self) -> None:
+        (self.output / self.package_name / ".额外说明").write_text("隐藏额外文件", encoding="utf-8")
+        result, exit_code = validate_source_extraction(self.source, self.output)
+        self.assertEqual(exit_code, 2)
+        self.assertTrue(any("单集文件夹必须只含" in issue for issue in result["episode_results"]["e001"]["issues"]))
 
     def test_missing_scene_image_blocks_episode(self) -> None:
         (self.output / self.scene_path).unlink()
@@ -202,7 +232,7 @@ class SourceExtractionValidationTests(unittest.TestCase):
     def test_visible_character_without_asset_blocks_episode(self) -> None:
         registry = self.registry()
         registry["episode_inventory"]["e001"]["visible_characters"].append("新人物")
-        self.write_json(self.output / "人物角色注册表.json", registry)
+        self.write_json(self.state / "人物角色注册表.json", registry)
         result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
         self.assertEqual(exit_code, 2)
         self.assertTrue(any("出镜人物未登记或缺图" in issue for issue in result["episode_results"]["e001"]["issues"]))
@@ -210,7 +240,7 @@ class SourceExtractionValidationTests(unittest.TestCase):
     def test_confirmed_female_lead_requires_a_linked_person_image(self) -> None:
         registry = self.registry()
         registry["lead_roles"]["female_lead"]["asset_files"] = []
-        self.write_json(self.output / "人物角色注册表.json", registry)
+        self.write_json(self.state / "人物角色注册表.json", registry)
         result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
         self.assertEqual(exit_code, 2)
         self.assertTrue(any("女主主角缺少已绑定的单人图片" in issue for issue in result["root_issues"]))
@@ -222,7 +252,7 @@ class SourceExtractionValidationTests(unittest.TestCase):
         registry["characters"][0]["assets"] = [generic]
         evidence = registry["characters"][0]["asset_evidence"][0]
         evidence["file"] = generic
-        self.write_json(self.output / "人物角色注册表.json", registry)
+        self.write_json(self.state / "人物角色注册表.json", registry)
         result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
         self.assertEqual(exit_code, 2)
         self.assertTrue(any("图片名必须绑定已核实名字" in issue for issue in result["episode_results"]["e001"]["issues"]))
@@ -231,7 +261,7 @@ class SourceExtractionValidationTests(unittest.TestCase):
         registry = self.registry()
         registry["lead_roles"]["female_lead"]["gender"] = "男"
         registry["lead_roles"]["female_lead"]["role"] = "男主"
-        self.write_json(self.output / "人物角色注册表.json", registry)
+        self.write_json(self.state / "人物角色注册表.json", registry)
         result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
         self.assertEqual(exit_code, 2)
         self.assertTrue(any("女主姓名、性别或角色分类字段不规范" in issue for issue in result["root_issues"]))
@@ -240,7 +270,7 @@ class SourceExtractionValidationTests(unittest.TestCase):
         registry = self.registry()
         registry["characters"][0]["appearances"].append({"episode_key": "e001", "time_seconds": 2.0})
         registry["episode_inventory"]["e001"]["visible_characters"] = []
-        self.write_json(self.output / "人物角色注册表.json", registry)
+        self.write_json(self.state / "人物角色注册表.json", registry)
         result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
         self.assertEqual(exit_code, 2)
         self.assertTrue(any("出镜清单不一致" in issue for issue in result["episode_results"]["e001"]["issues"]))
@@ -248,7 +278,7 @@ class SourceExtractionValidationTests(unittest.TestCase):
     def test_stale_source_hash_blocks_episode(self) -> None:
         registry = self.registry()
         registry["characters"][0]["asset_evidence"][0]["source_sha256"] = "b" * 64
-        self.write_json(self.output / "人物角色注册表.json", registry)
+        self.write_json(self.state / "人物角色注册表.json", registry)
         result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
         self.assertEqual(exit_code, 2)
         self.assertTrue(any("当前源文件指纹" in issue for issue in result["episode_results"]["e001"]["issues"]))
@@ -266,11 +296,11 @@ class SourceExtractionValidationTests(unittest.TestCase):
         registry = self.registry()
         registry["episode_inventory"]["e001"]["status"] = "partial"
         registry["episode_inventory"]["e001"]["text_status"] = "caption_text_only"
-        self.write_json(self.output / "人物角色注册表.json", registry)
+        self.write_json(self.state / "人物角色注册表.json", registry)
         run = self.run_manifest()
         run["delivery_status"] = "partial"
         run["episode_status"]["e001"] = "partial"
-        self.write_json(self.output / "run_manifest.json", run)
+        self.write_json(self.state / "run_manifest.json", run)
         strict_result, strict_code = validate_source_extraction(self.source, self.output)
         partial_result, partial_code = validate_source_extraction(self.source, self.output, allow_partial=True)
         self.assertEqual(strict_code, 2)
@@ -283,7 +313,7 @@ class SourceExtractionValidationTests(unittest.TestCase):
         started = datetime.fromisoformat(run["started_at"])
         run["finished_at"] = (started + timedelta(seconds=3601)).isoformat()
         run["actual_elapsed_seconds"] = 3601
-        self.write_json(self.output / "run_manifest.json", run)
+        self.write_json(self.state / "run_manifest.json", run)
         result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
         self.assertEqual(exit_code, 0)
         self.assertEqual(result["status"], "partial_passed")
@@ -296,7 +326,7 @@ class SourceExtractionValidationTests(unittest.TestCase):
             self.make_image(self.output / name)
             registry["characters"][0]["assets"].append(name)
             registry["characters"][0]["asset_evidence"].append(self.asset(name, "person"))
-        self.write_json(self.output / "人物角色注册表.json", registry)
+        self.write_json(self.state / "人物角色注册表.json", registry)
         result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
         self.assertEqual(exit_code, 2)
         self.assertTrue(any("1—5" in issue for issue in result["episode_results"]["e001"]["issues"]))

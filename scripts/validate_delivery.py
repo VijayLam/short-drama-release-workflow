@@ -20,6 +20,7 @@ from typing import Any
 
 from PIL import Image, ImageFilter, ImageStat
 from docx_text import read_docx_text
+from workflow_state import state_file, validate_image_directory, validate_visible_delivery_root
 
 REQUIRED = ["镜头", "人物", "台词", "字幕", "BGM", "音效", "尾帧", "禁止项"]
 FORBIDDEN = ("待补", "时间待定", "自行发挥", "见 Excel", "TODO", "字幕：字幕：", "第一帧")
@@ -316,7 +317,7 @@ def validate_registry(
     source_root: Path | None = None,
     registry_data: dict[str, Any] | None = None,
 ) -> list[str]:
-    path = root / "人物角色注册表.json"
+    path = state_file(root, "人物角色注册表.json")
     if registry_data is None and not path.exists():
         return ["缺少人物角色注册表.json"]
     data = registry_data if registry_data is not None else read_json(path)
@@ -695,10 +696,12 @@ def validate_package(
     if not expected_script.is_file():
         issues.append(f"每集必需的Word脚本不存在:{script_rel}")
     if pkg.is_dir():
-        visible_entries = {item.name for item in pkg.iterdir() if not item.name.startswith(".")}
+        visible_entries = {item.name for item in pkg.iterdir() if item.name != ".DS_Store"}
         required_entries = {"01_人物图片", "02_场景图片", expected_script.name}
         if visible_entries != required_entries:
             issues.append("单集文件夹必须只含人物图、场景图和Word脚本三项交付")
+        issues.extend(validate_image_directory(people))
+        issues.extend(validate_image_directory(scenes))
     if (pkg / "03_脚本").exists() or list(pkg.glob("*.md")):
         issues.append("每集脚本必须是文件夹根目录的DOCX，不得输出Markdown或旧03_脚本目录")
     person_files = sorted(p for p in people.iterdir() if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"})
@@ -807,12 +810,12 @@ def validate_package(
 def main() -> int:
     parser = argparse.ArgumentParser(description="严格验收短剧二次发行包")
     parser.add_argument("root", type=Path)
-    parser.add_argument("--manifest", type=Path, default=None)
+    parser.add_argument("--manifest", type=Path, default=None, help="内部生成清单路径；默认读取隐藏运行状态目录")
     parser.add_argument("--partial", action="store_true", help="只验收生成清单中明确标记为 partial 的已完成集数")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     root = args.root.expanduser().resolve()
-    manifest_path = (args.manifest or root / "生成清单.json").expanduser().resolve()
+    manifest_path = (args.manifest or state_file(root, "生成清单.json")).expanduser().resolve()
     manifest = read_json(manifest_path)
     root_issues = validate_source_evidence(root, manifest, partial=args.partial)
     contract, contract_issues = normalize_script_contract(manifest)
@@ -823,9 +826,9 @@ def main() -> int:
     source_root = Path(str(source_root_value)).expanduser().resolve() if source_root_value else root.parent
     if manifest and not source_root_value:
         root_issues.append("source_manifest缺少source_root，无法核验原片人物审核证据")
-    registry = read_json(root / "人物角色注册表.json")
+    registry = read_json(state_file(root, "人物角色注册表.json"))
     if not args.partial:
-        root_issues.extend(validate_registry(root, source_count, source_root))
+        root_issues.extend(validate_registry(root, source_count, source_root, registry))
     image_cache: dict[tuple[int, int, int], list[str]] = {}
     if not args.partial:
         root_issues.extend(validate_character_library(root, registry, image_cache))
@@ -841,6 +844,7 @@ def main() -> int:
     }
     expected_names = set(expected)
     actual_names = set(actual_packages)
+    root_issues.extend(validate_visible_delivery_root(root, expected_names))
     for name in sorted(expected_names - actual_names):
         root_issues.append(f"缺少清单声明的发行包:{name}")
     for name in sorted(actual_names - expected_names):
