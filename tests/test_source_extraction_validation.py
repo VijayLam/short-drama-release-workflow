@@ -45,10 +45,10 @@ class SourceExtractionValidationTests(unittest.TestCase):
         self.base = Path(self.temp.name)
         self.source = self.base / "source"
         self.output = self.source / "原片提取"
+        (self.source / ".short-drama-cache").mkdir(parents=True)
         self.output.mkdir(parents=True)
         self.state = state_dir(self.output)
         self.state.mkdir(parents=True)
-        (self.source / ".short-drama-cache").mkdir()
         self.source_hash = "a" * 64
         self.write_json(self.source / ".short-drama-cache" / "manifest.json", {
             "status": "ready",
@@ -194,6 +194,7 @@ class SourceExtractionValidationTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertEqual(result["status"], "passed")
         self.assertEqual(result["delivered_episodes"], ["e001"])
+        self.assertFalse((self.output / ".short-drama-cache").exists())
         visible = {item.name for item in self.output.iterdir() if not item.name.startswith(".")}
         self.assertEqual(visible, {self.package_name})
 
@@ -205,6 +206,12 @@ class SourceExtractionValidationTests(unittest.TestCase):
 
     def test_visible_root_non_episode_directory_is_rejected(self) -> None:
         (self.output / "附加说明").mkdir()
+        result, exit_code = validate_source_extraction(self.source, self.output)
+        self.assertEqual(exit_code, 2)
+        self.assertTrue(any("只允许逐集文件夹" in issue for issue in result["root_issues"]))
+
+    def test_hidden_cache_inside_formal_output_is_rejected(self) -> None:
+        (self.output / ".short-drama-cache").mkdir()
         result, exit_code = validate_source_extraction(self.source, self.output)
         self.assertEqual(exit_code, 2)
         self.assertTrue(any("只允许逐集文件夹" in issue for issue in result["root_issues"]))

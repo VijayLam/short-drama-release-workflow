@@ -88,7 +88,7 @@ errors
 - 默认不运行 ASR。只有具体集缺字幕、字幕识别不清或用户明确要求完整原声转写时才运行。`scripts/run_asr_batch.py` 强制一次一个 `--episode`、`--workers 1`，单集硬超时最多120秒；缺少集号、传入多集或并发数大于1会在访问模型前拒绝。ASR 超时不重试，记录未核时间窗后继续其他工作；任何一次调用都不能覆盖或重跑全剧。
 - `ffprobe` 可枚举媒体流、帧和字幕信息；不要为少量截图默认做整集 `-show_frames` 扫描。FFmpeg 输入侧 `-ss` 会先定位到附近 seek point；`-accurate_seek` 会解码并丢弃到目标位置，因此最终图必须校验实际 PTS/time_base，不能用请求时间冒充真实帧时间。
 - macOS Vision 每次运行前查询当前系统支持的识别语言，选择简体/繁体中文及可用英语；无中文识别能力时阻塞 OCR，不得生成 `text_free=true`。其他 OCR 引擎也须在回执中列出实际语言。OCR 结果用于发现画面文字，不作“绝对无字”证明；识别结果为空仍须对正式图片原尺寸目视确认。
-- 只在隐藏的 `<输出目录>/.short-drama-cache/release-workflow/run_manifest.json` 记录：模式、源清单指纹、开始/截止/结束时间、实际关键路径总用时、逐阶段真实起止区间和墙钟秒数、逐集状态、源集数、已交付/阻塞/未扫描集、实际并行峰值、字幕/OCR/ASR 证据状态、人物/场景图片数和主要阻塞原因。并行阶段允许重叠；记录起止区间，不能把阶段秒数相加冒充总耗时。未运行阶段可写 `null`；已运行阶段必须有实测时间，禁止留 `null` 或按经验补数。
+- 只在正式输出目录同级隐藏目录 `<输出目录父目录>/.short-drama-cache/release-workflow/<输出目录名>/run_manifest.json` 记录：模式、源清单指纹、开始/截止/结束时间、实际关键路径总用时、逐阶段真实起止区间和墙钟秒数、逐集状态、源集数、已交付/阻塞/未扫描集、实际并行峰值、字幕/OCR/ASR 证据状态、人物/场景图片数和主要阻塞原因。并行阶段允许重叠；记录起止区间，不能把阶段秒数相加冒充总耗时。未运行阶段可写 `null`；已运行阶段必须有实测时间，禁止留 `null` 或按经验补数。
 - 对 Skill 或工具改版，用同一集真实视频、同一交付合同比较改版前后的整集总耗时及阶段耗时。合成样片、单帧抽取、manifest 建立只能作为对应子步骤的基准，不能外推成30集端到端速度。
 - 把机器可验证和必须人工判断的项目分开：机器检查源 PTS/time_base、原始和最终像素尺寸、裁切坐标、OCR 结果、文件引用和脚本时间轴；人工只检查最终入选图的身份、单人边界、脸部/动作清晰度、场景作用，以及脚本与源事实是否混淆。不得为未交付候选保存审计档案。
 - 原片提取图片必须作为真实文件交付：每个已确认出镜角色至少有一张通过单人、清晰、无字复核的原片图；每个可辨认场景至少有一张无人、无字、空间可辨的原片图。只有名单、联系表、空目录或“找不到”一句话都不算图片交付；无合格原片帧时标明检查范围和具体失败原因，并将对应资产状态设为阻塞。
@@ -173,7 +173,7 @@ visual_review_status
 
 ## 原片记录合同
 
-该合同只用于 source_extraction 模式。每集文件夹只包含 `01_人物图片/`、`02_场景图片/` 和 `03_第NN集剧集脚本.docx`；正式输出根目录只包含逐集文件夹。DOCX 用一段话概括本集剧情和各角色走向。内部 episode 记录另外包含源文件路径、时长、文本来源、时间码、说话人证据/待确认状态、动作节点、出镜人物、图片路径和未覆盖项，保存在 `<输出目录>/.short-drama-cache/`，不进入用户可见交付。图片登记保留实际 PTS、time_base、原始宽高和目视结果。OCR 采样时间必须标为“识别到该画面文字的帧时间”，不得声称是字幕起止时间；不能凭字幕补动作或推断说话人。
+该合同只用于 source_extraction 模式。每集文件夹只包含 `01_人物图片/`、`02_场景图片/` 和 `03_第NN集剧集脚本.docx`；正式输出目录只包含逐集文件夹。DOCX 用一段话概括本集剧情和各角色走向。内部 episode 记录另外包含源文件路径、时长、文本来源、时间码、说话人证据/待确认状态、动作节点、出镜人物、图片路径和未覆盖项，保存在正式输出目录同级的隐藏状态目录，不进入用户可见交付。图片登记保留实际 PTS、time_base、原始宽高和目视结果。OCR 采样时间必须标为“识别到该画面文字的帧时间”，不得声称是字幕起止时间；不能凭字幕补动作或推断说话人。
 
 脚本覆盖状态分别使用：`caption_text_only`、`asr_draft`、`audio_human_verified`、`partial`。只有全部要求的对白时间段均有音频或嵌入字幕证据并完成必要核对，才可标为完整；只有 OCR 字幕的集必须保持字幕记录/部分状态。没有通过质量门槛的场景图应记录检查范围和原因，并阻塞该地点图片验收；不得以空场景目录、多人镜头或带字画面替代。
 
@@ -182,7 +182,7 @@ visual_review_status
 原片提取必须运行 `scripts/validate_source_extraction.py <源目录> --output <源目录内输出目录> --json`；请求部分交付时增加 `--partial`。验收器只读取源目录隐藏缓存中的输入清单，以及输出目录隐藏缓存中的注册表/运行清单，再检查脚本和最终图片；不扫描视频，也不再次运行 OCR/ASR。正式根目录和单集目录任何额外可见交付项都会导致验收失败。
 
 - 输入清单使用 `<源目录>/.short-drama-cache/manifest.json`；输入清单与运行清单都保存同一个排序后的 `episode_key + SHA256` 指纹 `source_manifest_sha256`，每集盘点和每张图片都保存对应的 `source_sha256`。
-- `人物角色注册表.json` 必须含 `episode_inventory`、`characters`、`scene_assets` 和 `lead_roles`，保存到隐藏目录 `<输出目录>/.short-drama-cache/release-workflow/`。每集记录源 SHA、状态、实际出镜人物、实际地点、Word 脚本相对路径及 `text_status`。角色的 `assets` 只列全剧1—5张不同的已验收代表图；`episode_assets` 按集映射本集目录中的图片副本，副本 SHA256 必须与对应代表图一致，复用不重复抽帧。角色还记录姓名/候选编号、性别、叙事分类、身份状态、逐集 `appearances` 和逐图 `asset_evidence`；注册表出镜集数必须与每集 `visible_characters` 双向一致。场景记录含 `scene_id` 和对应集目录内的逐图证据。`lead_roles` 必须分别明确 `female_lead` 与 `male_lead` 的姓名、性别、叙事分类、原片身份依据、剧情主线依据和图片路径，或用带证据的 `not_applicable` 说明角色不存在。仅凭丈夫/妻子等亲属关系不能定主角。
+- `人物角色注册表.json` 必须含 `episode_inventory`、`characters`、`scene_assets` 和 `lead_roles`，保存到正式输出目录同级隐藏目录 `<输出目录父目录>/.short-drama-cache/release-workflow/<输出目录名>/`。每集记录源 SHA、状态、实际出镜人物、实际地点、Word 脚本相对路径及 `text_status`。角色的 `assets` 只列全剧1—5张不同的已验收代表图；`episode_assets` 按集映射本集目录中的图片副本，副本 SHA256 必须与对应代表图一致，复用不重复抽帧。角色还记录姓名/候选编号、性别、叙事分类、身份状态、逐集 `appearances` 和逐图 `asset_evidence`；注册表出镜集数必须与每集 `visible_characters` 双向一致。场景记录含 `scene_id` 和对应集目录内的逐图证据。`lead_roles` 必须分别明确 `female_lead` 与 `male_lead` 的姓名、性别、叙事分类、原片身份依据、剧情主线依据和图片路径，或用带证据的 `not_applicable` 说明角色不存在。仅凭丈夫/妻子等亲属关系不能定主角。
 - `人物角色注册表.json` 必须记录男女主姓名、性别、主线角色分类、证据集数/时间/原文、对应的分集图片路径或“缺图/未核验”状态；不能只写视觉暂称或生成器内部字段。它是内部验收状态，不能作为可见交付物输出。
 - 每张图片证据至少有 `file`、`episode_key`、`source_sha256`、`requested_seconds`、真实 `actual_pts_ticks`、`time_base`、实际 `image_dimensions`、中文 OCR 语言与结果、人工清晰度和用途结论；人物必须有 `single_person=true`，场景必须有 `scene_empty=true`。裁切图另登记源尺寸和裁切坐标。
 - 隐藏的 `run_manifest.json` 记录 `started_at`、`deadline_at`、`finished_at`、`hard_limit_seconds`、`actual_elapsed_seconds`、完整 `episode_status` 和 `stage_events`。必需计时阶段为 `input_manifest`、`role_scene_coverage`、`asset_extract_ocr`、`script`、`validation`；ASR 可选。每个已运行阶段必须有起止时间和实测 `wall_seconds`。生成清单与源清单也放在同一隐藏状态目录。

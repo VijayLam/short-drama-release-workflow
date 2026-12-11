@@ -3,7 +3,7 @@ from pathlib import Path
 import shutil
 
 
-STATE_DIRNAME = ".short-drama-cache/release-workflow"
+STATE_PARENT = ".short-drama-cache/release-workflow"
 LEGACY_STATE_FILES = (
     "run_manifest.json",
     "人物角色注册表.json",
@@ -13,7 +13,8 @@ LEGACY_STATE_FILES = (
 
 
 def state_dir(output: Path) -> Path:
-    return output / STATE_DIRNAME
+    output = output.expanduser().resolve()
+    return output.parent / STATE_PARENT / output.name
 
 
 def state_file(output: Path, name: str) -> Path:
@@ -42,11 +43,8 @@ def validate_visible_delivery_root(output: Path, expected_packages: set[str]) ->
     """The visible delivery root contains only the requested episode folders."""
     if not output.is_dir():
         return ["正式输出目录不存在"]
-    state = output / ".short-drama-cache"
     issues: list[str] = []
-    if state.exists() and (state.is_symlink() or not state.is_dir()):
-        issues.append("隐藏运行状态路径必须是输出目录内的普通目录")
-    visible = [child for child in output.iterdir() if child.name not in {".DS_Store", ".short-drama-cache"}]
+    visible = [child for child in output.iterdir() if child.name != ".DS_Store"]
     issues.extend(
         f"正式输出根目录只允许普通逐集文件夹:{item.name}"
         for item in visible if item.is_symlink() or not item.is_dir()
