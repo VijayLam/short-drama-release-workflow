@@ -25,10 +25,9 @@ class DeliveryFingerprintTests(unittest.TestCase):
         )
         state_file(self.root, "人物角色注册表.json").write_text('{"characters":{}}', encoding="utf-8")
         package = self.root / "01_输出款_第01集"
-        (package / "01_人物图片").mkdir(parents=True)
-        (package / "02_场景图片").mkdir()
-        (package / "01_人物图片" / "人物_甲_站立_平静_第01集_00分01.0秒.png").write_bytes(b"asset-a")
-        (package / "03_第01集剧集脚本.docx").write_bytes(b"word-script")
+        package.mkdir(parents=True)
+        (package / "人物_甲_站立_平静_第01集_00分01.0秒.png").write_bytes(b"asset-a")
+        (package / "第01集_剧情脚本.docx").write_bytes(b"word-script")
 
     def tearDown(self) -> None:
         self.temp.cleanup()
@@ -40,7 +39,7 @@ class DeliveryFingerprintTests(unittest.TestCase):
         self.assertEqual(before, compute(self.root)["fingerprint"])
 
         before = compute(self.root)["fingerprint"]
-        asset = next((self.root / "01_输出款_第01集" / "01_人物图片").iterdir())
+        asset = next((self.root / "01_输出款_第01集").glob("人物_*.png"))
         asset.write_bytes(b"asset-b")
         self.assertNotEqual(before, compute(self.root)["fingerprint"])
 

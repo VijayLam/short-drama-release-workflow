@@ -63,14 +63,14 @@ class SourceExtractionValidationTests(unittest.TestCase):
                 "sha256": self.source_hash,
             }]),
         })
-        self.package_name = "01_原片提取_第01集"
-        self.person_path = f"{self.package_name}/01_人物图片/人物_主角_站立_平静_第01集_00分01.0秒.png"
-        self.scene_path = f"{self.package_name}/02_场景图片/场景_客厅_沙发与餐桌_第01集_00分01.0秒.png"
+        self.package_name = "第01集"
+        self.person_path = f"{self.package_name}/人物_女主-主角_站立_平静_第01集_00分01.0秒.png"
+        self.scene_path = f"{self.package_name}/场景_客厅_沙发与餐桌_第01集_00分01.0秒.png"
         self.make_image(self.output / self.person_path)
         self.make_image(self.output / self.scene_path)
         write_minimal_docx(
-            self.output / self.package_name / "03_第01集剧集脚本.docx",
-            "本集主角拒绝家人替她作决定，家人提出要求后，她拿出证据并要求当面说清，双方关系由争执转为僵持。",
+            self.output / self.package_name / "第01集_剧情脚本.docx",
+            "出场人物\n主角（女主）\n场景描述\n客厅，沙发与餐桌分居两边。\n本集完整剧情\n本集主角拒绝家人替她作决定，家人提出要求后，她拿出证据并要求当面说清，双方关系由争执转为僵持。",
         )
         self.write_json(self.state / "人物角色注册表.json", self.registry())
         self.write_json(self.state / "run_manifest.json", self.run_manifest())
@@ -102,6 +102,8 @@ class SourceExtractionValidationTests(unittest.TestCase):
             "ocr_text": [],
         }
         row["single_person" if asset_type == "person" else "scene_empty"] = True
+        if asset_type == "scene":
+            row["environment_clear"] = True
         return row
 
     def registry(self) -> dict:
@@ -159,7 +161,7 @@ class SourceExtractionValidationTests(unittest.TestCase):
                     "status": "complete",
                     "visible_characters": ["主角"],
                     "visible_scenes": ["客厅"],
-                    "script_file": "01_原片提取_第01集/03_第01集剧集脚本.docx",
+                    "script_file": "第01集/第01集_剧情脚本.docx",
                     "text_status": "audio_human_verified",
                 }
             },
@@ -189,6 +191,46 @@ class SourceExtractionValidationTests(unittest.TestCase):
             "episode_status": {"e001": "complete"},
         }
 
+    def test_flat_occupied_scene_after_minute_is_valid(self):
+        from validate_source_extraction import validate_asset
+        relative = "第01集/场景_客厅_夜间_第01集_01分05.0秒.png"
+        self.make_image(self.output / relative)
+        asset = dict(self.asset(relative, "scene"), scene_empty=False, environment_clear=True,
+                     requested_seconds=65, actual_pts_ticks=1950)
+        _, issues = validate_asset(self.output, {"e001": self.source_hash}, asset, "scene")
+        self.assertEqual(issues, [])
+
+    def test_flat_extra_folder_rejected(self):
+        from workflow_state import flat_package_issues
+        d=self.output / "第01集"
+        (d / "人物图片").mkdir(parents=True)
+        self.assertTrue(flat_package_issues(d, set()))
+
+    def test_occupied_scene_requires_clear_environment_and_word_instruction(self):
+        data = self.registry()
+        scene = data["scene_assets"][0]
+        scene["scene_empty"] = False
+        self.write_json(self.state / "人物角色注册表.json", data)
+        result, code = validate_source_extraction(self.source, self.output)
+        self.assertEqual(code, 2)
+        self.assertIn("仅参考环境", str(result))
+        write_minimal_docx(self.output / self.package_name / "第01集_剧情脚本.docx",
+                           "出场人物\n主角（女主）\n场景描述\n客厅有沙发，仅参考环境，忽略图中人物。\n本集完整剧情\n主角回家后说明情况。")
+        self.assertEqual(validate_source_extraction(self.source, self.output)[1], 0)
+        scene["environment_clear"] = False
+        self.write_json(self.state / "人物角色注册表.json", data)
+        self.assertEqual(validate_source_extraction(self.source, self.output)[1], 2)
+
+    def test_single_lead_without_other_gender_slot(self):
+        data = self.registry()
+        del data["lead_roles"]["male_lead"]
+        self.write_json(self.state / "人物角色注册表.json", data)
+        self.assertEqual(validate_source_extraction(self.source, self.output)[1], 0)
+
+    def test_minute_rollover(self):
+        from extract_selected_frames import filename_timecode
+        self.assertEqual(filename_timecode(59.98), "01分00.0秒")
+
     def test_complete_source_extraction_passes(self) -> None:
         result, exit_code = validate_source_extraction(self.source, self.output)
         self.assertEqual(exit_code, 0)
@@ -216,12 +258,12 @@ class SourceExtractionValidationTests(unittest.TestCase):
         self.assertEqual(exit_code, 2)
         self.assertTrue(any("只允许逐集文件夹" in issue for issue in result["root_issues"]))
 
-    def test_extra_non_image_inside_person_folder_is_rejected(self) -> None:
-        extra = self.output / self.package_name / "01_人物图片" / "备注.txt"
+    def test_extra_notes_in_package_are_rejected(self) -> None:
+        extra = self.output / self.package_name / "备注.txt"
         extra.write_text("额外文件", encoding="utf-8")
         result, exit_code = validate_source_extraction(self.source, self.output)
         self.assertEqual(exit_code, 2)
-        self.assertTrue(any("图片目录只允许图片文件" in issue for issue in result["episode_results"]["e001"]["issues"]))
+        self.assertTrue(any("单集文件夹必须只含" in issue for issue in result["episode_results"]["e001"]["issues"]))
 
     def test_hidden_package_extra_is_rejected(self) -> None:
         (self.output / self.package_name / ".额外说明").write_text("隐藏额外文件", encoding="utf-8")
@@ -254,7 +296,7 @@ class SourceExtractionValidationTests(unittest.TestCase):
 
     def test_person_filename_cannot_use_clothing_as_character_name(self) -> None:
         registry = self.registry()
-        generic = "01_原片提取_第01集/01_人物图片/人物_灰衣女性_站立_平静_第01集_00分01.0秒.png"
+        generic = "第01集/人物_灰衣女性_站立_平静_第01集_00分01.0秒.png"
         self.make_image(self.output / generic)
         registry["characters"][0]["assets"] = [generic]
         evidence = registry["characters"][0]["asset_evidence"][0]
@@ -271,7 +313,7 @@ class SourceExtractionValidationTests(unittest.TestCase):
         self.write_json(self.state / "人物角色注册表.json", registry)
         result, exit_code = validate_source_extraction(self.source, self.output, allow_partial=True)
         self.assertEqual(exit_code, 2)
-        self.assertTrue(any("女主姓名、性别或角色分类字段不规范" in issue for issue in result["root_issues"]))
+        self.assertTrue(any("姓名、性别或角色分类字段不规范" in issue for issue in result["root_issues"]))
 
     def test_registry_appearance_missing_from_episode_inventory_blocks(self) -> None:
         registry = self.registry()
@@ -329,7 +371,7 @@ class SourceExtractionValidationTests(unittest.TestCase):
     def test_more_than_five_person_images_fails(self) -> None:
         registry = self.registry()
         for index in range(2, 7):
-            name = f"01_原片提取_第01集/01_人物图片/人物_主角_动作{index}_平静_第01集_00分0{index}.0秒.png"
+            name = f"第01集/人物_女主-主角_动作{index}_平静_第01集_00分0{index}.0秒.png"
             self.make_image(self.output / name)
             registry["characters"][0]["assets"].append(name)
             registry["characters"][0]["asset_evidence"].append(self.asset(name, "person"))

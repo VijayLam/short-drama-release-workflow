@@ -38,9 +38,8 @@ def timecode(seconds: float) -> str:
 
 
 def filename_timecode(seconds: float) -> str:
-    minutes = int(seconds // 60)
-    remainder = seconds - minutes * 60
-    return f"{minutes:02d}分{remainder:04.1f}秒"
+    minutes, tenths = divmod(round(seconds * 10), 600)
+    return f"{minutes:02d}分{tenths // 10:02d}.{tenths % 10}秒"
 
 
 def output_with_actual_timecode(path: Path, seconds: float) -> Path:

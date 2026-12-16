@@ -20,7 +20,7 @@ from typing import Any
 
 from PIL import Image, ImageFilter, ImageStat
 from docx_text import read_docx_text
-from workflow_state import state_file, validate_image_directory, validate_visible_delivery_root
+from workflow_state import flat_package_issues, state_file, validate_visible_delivery_root
 
 REQUIRED = ["镜头", "人物", "台词", "字幕", "BGM", "音效", "尾帧", "禁止项"]
 FORBIDDEN = ("待补", "时间待定", "自行发挥", "见 Excel", "TODO", "字幕：字幕：", "第一帧")
@@ -39,6 +39,12 @@ DEFAULT_SCRIPT_CONTRACT = {
 
 def normalize_role(value: str) -> str:
     return str(value or "").strip().replace("-", "_")
+
+
+def person_identity(path: Path, registered: set[str]) -> str:
+    label = path.stem.split("_", 2)[1]
+    full = normalize_role(label)
+    return full if full in registered else normalize_role(label.partition("-")[2] or label)
 
 
 def parse_episode_number(value: Any) -> int | None:
@@ -512,7 +518,12 @@ def validate_character_library(
             if not isinstance(relative, str) or Path(relative).is_absolute() or ".." in Path(relative).parts:
                 issues.append(f"角色{name}:人物图片相对路径无效:{relative}")
                 continue
-            image_path = (root / relative).resolve()
+            candidate = root / relative
+            if (len(Path(relative).parts) != 2 or candidate.is_symlink() or candidate.parent.is_symlink()
+                    or not re.fullmatch(r"(\d{2,})_输出款_第\1集", candidate.parent.name)):
+                issues.append(f"角色{name}:人物图必须直接放在对应单集目录:{relative}")
+                continue
+            image_path = candidate.resolve()
             try:
                 image_path.relative_to(root.resolve())
             except ValueError:
@@ -521,11 +532,8 @@ def validate_character_library(
             if not image_path.is_file():
                 issues.append(f"角色{name}:登记的人物图不存在:{relative}")
                 continue
-            if image_path.parent.name != "01_人物图片":
-                issues.append(f"角色{name}:人物图必须位于对应集的01_人物图片目录:{relative}")
-                continue
             filename = image_path.name
-            if not PERSON_NAME_RE.match(image_path.stem) or name not in filename:
+            if not PERSON_NAME_RE.match(image_path.stem) or person_identity(image_path, {normalize_role(name)}) != normalize_role(name):
                 issues.append(f"角色{name}:{filename}人物文件名或身份绑定错误")
             review = reviews.get(relative) or reviews.get(filename)
             if not isinstance(review, dict) or any(
@@ -634,6 +642,8 @@ def validate_package_image_audit(
                 issues.append(f"{Path(name).name}:{label}没有通过清晰度检查")
             if key == "person_images" and row.get("single_person") is not True:
                 issues.append(f"{Path(name).name}:人物图没有通过单人检查")
+            if key == "scene_images" and (row.get("environment_clear") is not True or not isinstance(row.get("scene_empty"), bool)):
+                issues.append(f"{Path(name).name}:场景图需确认空间清晰并记录是否有人")
     return issues
 
 
@@ -643,10 +653,11 @@ def validate_script_diversity(root: Path, expected: dict[str, dict[str, Any]]) -
     by_episode: dict[str, list[tuple[str, str]]] = {}
     for package_name, item in expected.items():
         episode_number = parse_episode_number(item.get("episode"))
-        default_script = f"03_第{episode_number or 1:02d}集剧集脚本.docx"
-        script_rel = str(item.get("script") or default_script)
-        path = root / package_name / script_rel
-        if not path.exists():
+        default_script = f"第{episode_number or 1:02d}集_剧情脚本.docx"
+        if Path(package_name).name != package_name or package_name in {".", ".."}:
+            continue
+        path = root / package_name / default_script
+        if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
             continue
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         episode = str(item.get("episode") or "")
@@ -680,41 +691,32 @@ def validate_package(
 ) -> list[str]:
     issues: list[str] = []
     contract = contract or dict(DEFAULT_SCRIPT_CONTRACT)
-    people = pkg / "01_人物图片"
-    scenes = pkg / "02_场景图片"
-    if not people.is_dir() or not scenes.is_dir():
-        return ["目录不完整"]
-    episode_number = parse_episode_number((expected or {}).get("episode"))
-    default_script = f"03_第{episode_number or 1:02d}集剧集脚本.docx"
-    script_rel = str((expected or {}).get("script") or default_script)
-    if expected and script_rel != default_script:
-        issues.append(f"脚本路径必须使用单集Word命名:{script_rel}")
-        script_rel = default_script
-    expected_script = pkg / script_rel
-    if expected_script.is_symlink():
-        issues.append(f"Word脚本不能是符号链接:{script_rel}")
-    if not expected_script.is_file():
-        issues.append(f"每集必需的Word脚本不存在:{script_rel}")
-    if pkg.is_dir():
-        visible_entries = {item.name for item in pkg.iterdir() if item.name != ".DS_Store"}
-        required_entries = {"01_人物图片", "02_场景图片", expected_script.name}
-        if visible_entries != required_entries:
-            issues.append("单集文件夹必须只含人物图、场景图和Word脚本三项交付")
-        issues.extend(validate_image_directory(people))
-        issues.extend(validate_image_directory(scenes))
+    if pkg.is_symlink() or not pkg.is_dir():
+        return [f"单集目录无效:{pkg.name}"]
+    episode_number = parse_episode_number((expected or {}).get("episode") or pkg.name)
+    script_name = f"第{episode_number or 1:02d}集_剧情脚本.docx"
+    if expected and expected.get("script", script_name) != script_name:
+        issues.append(f"脚本路径必须使用单集Word命名:{script_name}")
+    expected_script = pkg / script_name
+    if expected_script.is_symlink() or not expected_script.is_file():
+        issues.append(f"每集必需的Word脚本不存在或为符号链接:{script_name}")
     if (pkg / "03_脚本").exists() or list(pkg.glob("*.md")):
         issues.append("每集脚本必须是文件夹根目录的DOCX，不得输出Markdown或旧03_脚本目录")
-    person_files = sorted(p for p in people.iterdir() if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"})
-    scene_files = sorted(p for p in scenes.iterdir() if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"})
+    images = sorted(p for p in pkg.iterdir() if not p.is_symlink() and p.is_file()
+                    and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"})
+    person_files = [p for p in images if p.name.startswith("人物_")]
+    scene_files = [p for p in images if p.name.startswith("场景_")]
+    image_names = {p.name for p in person_files + scene_files}
+    issues.extend(flat_package_issues(pkg, image_names | {script_name}))
     role_counts: dict[str, int] = {}
     for p in person_files:
         if not PERSON_NAME_RE.match(p.stem):
             issues.append(f"{p.name}:人物文件名不符合规范")
-        role = p.stem.split("_", 3)[1] if p.stem.startswith("人物_") else p.stem
+        role = person_identity(p, registry_roles)
         role_counts[role] = role_counts.get(role, 0) + 1
-        if registry_roles and normalize_role(role) not in registry_roles:
+        if role not in registry_roles:
             issues.append(f"{p.name}:人物角色未登记:{role}")
-        elif registry_status.get(normalize_role(role)) != "已确认":
+        elif registry_status.get(role) != "已确认":
             issues.append(f"{p.name}:人物角色未完成身份确认:{role}")
         issues.extend(f"{p.name}:{x}" for x in check_image(p, image_cache))
     for role, count in role_counts.items():
@@ -729,20 +731,13 @@ def validate_package(
             issues.append(f"{p.name}:疑似人物近景或泛化场景名")
         issues.extend(f"{p.name}:{x}" for x in check_image(p, image_cache))
     issues.extend(validate_package_image_audit(expected, person_files, scene_files))
-    all_scripts = sorted(pkg.glob("03_第*集剧集脚本.docx"))
-    if any(script.is_symlink() for script in all_scripts):
-        issues.append("Word脚本不能是符号链接")
-    scripts_files = [script for script in all_scripts if script.is_file() and not script.is_symlink()]
-    if len(scripts_files) != 1:
-        issues.append(f"Word脚本文件数量必须为1:{len(scripts_files)}")
-    if expected_script.is_file() and expected_script not in scripts_files:
-        issues.append(f"脚本文件名与集数不匹配:{expected_script.name}")
-    for script in scripts_files:
+    if expected_script.is_file() and not expected_script.is_symlink():
+        script = expected_script
         try:
             text = read_docx_text(script)
         except (OSError, KeyError, ValueError, zipfile.BadZipFile, ET.ParseError):
             issues.append(f"Word脚本无法读取:{script.name}")
-            continue
+            return issues
         if not text.strip():
             issues.append(f"Word脚本内容为空:{script.name}")
         if not scene_files:
@@ -759,6 +754,12 @@ def validate_package(
             issues.append(f"{script.name}:一键复制标记不唯一")
         if text.find("【一键复制开始】") > text.find("【一键复制结束】"):
             issues.append(f"{script.name}:一键复制标记顺序错误")
+        audit = (expected or {}).get("image_audit")
+        scenes = audit.get("scene_images") if isinstance(audit, dict) else None
+        if isinstance(scenes, list) and any(isinstance(row, dict) and row.get("scene_empty") is False for row in scenes):
+            prompt = text.partition("【一键复制开始】")[2].partition("【一键复制结束】")[0]
+            if "仅参考环境" not in prompt or "忽略图中人物" not in prompt:
+                issues.append(f"{script.name}:含人场景图需在复制区说明仅参考环境，忽略图中人物")
         shot_blocks = [
             x for x in re.split(r"(?=^###\s*镜头)", text, flags=re.M)
             if x.lstrip().startswith("###") and "镜头" in x[:40]
@@ -799,10 +800,7 @@ def validate_package(
             if "字幕：无对白" in block:
                 issues.append(f"{script.name}:镜头{idx}把无对白错误写成字幕")
             for ref in IMAGE_REF_RE.findall(block):
-                ref_path = people / ref
-                if not ref_path.exists():
-                    ref_path = scenes / ref
-                if not ref_path.exists():
+                if ref not in image_names:
                     issues.append(f"{script.name}:镜头{idx}引用不存在:{ref}")
     return issues
 
@@ -835,12 +833,12 @@ def main() -> int:
     expected = package_entries(manifest)
     actual_dirs = {
         p.name: p for p in root.iterdir()
-        if p.is_dir() and not p.name.startswith(".") and p.name not in {"__pycache__"}
+        if not p.is_symlink() and p.is_dir() and not p.name.startswith(".") and p.name not in {"__pycache__"}
     } if root.is_dir() else {}
     actual_packages = {
         name: path
         for name, path in actual_dirs.items()
-        if re.match(r"^\d{2}_", name) and name in expected
+        if re.match(r"^\d{2,}_", name) and name in expected
     }
     expected_names = set(expected)
     actual_names = set(actual_packages)

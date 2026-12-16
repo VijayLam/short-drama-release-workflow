@@ -29,15 +29,12 @@ class CharacterCoverageTests(unittest.TestCase):
         self.contact.mkdir(parents=True)
         Image.effect_noise((640, 640), 100).convert("RGB").save(self.contact / "e001.png")
         self.package = self.output / "01_输出款_第01集"
-        self.people = self.package / "01_人物图片"
-        self.scenes = self.package / "02_场景图片"
-        self.people.mkdir(parents=True)
-        self.scenes.mkdir()
+        self.package.mkdir()
         self.assets = [
-            "01_输出款_第01集/01_人物图片/人物_林梅_正面看镜头_平静_第01集_00分01.0秒.png",
-            "01_输出款_第01集/01_人物图片/人物_林梅_全身站立_克制_第01集_00分02.0秒.png",
-            "01_输出款_第01集/01_人物图片/人物_林梅_抬手指向门口_愤怒_第01集_00分03.0秒.png",
-            "01_输出款_第01集/01_人物图片/人物_林梅_侧身灰外套_惊讶_第01集_00分04.0秒.png",
+            "01_输出款_第01集/人物_女主-林梅_正面看镜头_平静_第01集_00分01.0秒.png",
+            "01_输出款_第01集/人物_女主-林梅_全身站立_克制_第01集_00分02.0秒.png",
+            "01_输出款_第01集/人物_女主-林梅_抬手指向门口_愤怒_第01集_00分03.0秒.png",
+            "01_输出款_第01集/人物_女主-林梅_侧身灰外套_惊讶_第01集_00分04.0秒.png",
         ]
         for relative in self.assets:
             Image.effect_noise((640, 640), 100).convert("RGB").save(self.output / relative)
@@ -187,9 +184,16 @@ class CharacterCoverageTests(unittest.TestCase):
         issues = validate_character_library(self.output, self.registry, {})
         self.assertTrue(any("内容重复" in issue for issue in issues))
 
+    def test_recognizes_registered_role_name_without_substring_matching(self) -> None:
+        with patch("validate_delivery.check_image", return_value=[]):
+            issues = validate_package(self.package, None, {"林梅"}, {"林梅": "已确认"}, {})
+            self.assertFalse(any("未登记" in issue or "身份确认" in issue for issue in issues))
+            issues = validate_package(self.package, None, {"梅"}, {"梅": "已确认"}, {})
+            self.assertTrue(any("未登记" in issue for issue in issues))
+
     def test_unregistered_episode_person_image_blocks(self) -> None:
         Image.effect_noise((640, 640), 100).convert("RGB").save(
-            self.people / "人物_未登记角色_站立_平静_第01集_00分05.0秒.png"
+            self.package / "人物_未登记角色_站立_平静_第01集_00分05.0秒.png"
         )
         with patch("validate_delivery.check_image", return_value=[]):
             issues = validate_package(self.package, None, {"林梅"}, {"林梅": "已确认"}, {}, None)

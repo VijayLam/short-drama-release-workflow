@@ -88,7 +88,7 @@ class RuntimeContractTests(unittest.TestCase):
                     "episode": "1",
                     "variant": "输出款",
                     "artifact_id": "e001-test",
-                    "script": "03_第01集剧集脚本.docx",
+                    "script": "第01集_剧情脚本.docx",
                 }
             ],
         }
@@ -137,6 +137,8 @@ class RuntimeContractTests(unittest.TestCase):
                 }],
                 "scene_images": [{
                     "file": scenes[0].name,
+                    "scene_empty": False,
+                    "environment_clear": True,
                     "ocr_status": "complete",
                     "ocr_engine": "mock-ocr",
                     "ocr_languages": ["zh-Hans", "en-US"],
@@ -148,6 +150,9 @@ class RuntimeContractTests(unittest.TestCase):
             }
         }
         self.assertEqual(validate_package_image_audit(expected, people, scenes), [])
+        expected["image_audit"]["scene_images"][0]["environment_clear"] = False
+        self.assertTrue(validate_package_image_audit(expected, people, scenes))
+        expected["image_audit"]["scene_images"][0]["environment_clear"] = True
         expected["image_audit"]["scene_images"][0]["text_free"] = False
         issues = validate_package_image_audit(expected, people, scenes)
         self.assertTrue(any("场景图没有通过无可见文字检查" in issue for issue in issues))
@@ -164,11 +169,11 @@ class RuntimeContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             packages = {
-                "01_输出款_第01集": {"episode": "e001", "script": "03_第01集剧集脚本.docx"},
-                "02_输出款_第01集": {"episode": "e001", "script": "03_第01集剧集脚本.docx"},
+                "01_输出款_第01集": {"episode": "e001", "script": "第01集_剧情脚本.docx"},
+                "02_输出款_第01集": {"episode": "e001", "script": "第01集_剧情脚本.docx"},
             }
             for name in packages:
-                script = root/name/"03_第01集剧集脚本.docx"
+                script = root/name/"第01集_剧情脚本.docx"
                 write_minimal_docx(script, [name])
             issues = validate_script_diversity(root, packages)
             self.assertTrue(any("发行包数量超过1" in issue for issue in issues))
@@ -297,10 +302,7 @@ class RuntimeContractTests(unittest.TestCase):
     def test_package_validator_uses_custom_script_duration(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             package = Path(temp) / "01_输出款_第01集"
-            people = package / "01_人物图片"
-            scenes = package / "02_场景图片"
-            people.mkdir(parents=True)
-            scenes.mkdir()
+            package.mkdir()
             script = [
                 "家人逼我带娃｜第01集｜输出款",
                 "▲预估时长：45秒｜画幅：9:16竖屏｜清晰度：720p以上",
@@ -321,7 +323,7 @@ class RuntimeContractTests(unittest.TestCase):
                     "使用图片：无。场景图：无合格场景图，按文字场景生成。",
                 ])
             script.append("【一键复制结束】")
-            write_minimal_docx(package / "03_第01集剧集脚本.docx", script)
+            write_minimal_docx(package / "第01集_剧情脚本.docx", script)
             contract, issues = normalize_script_contract({
                 "script_contract": {
                     "total_duration_seconds": 45,
@@ -338,10 +340,8 @@ class RuntimeContractTests(unittest.TestCase):
     def test_package_validator_reads_docx_from_episode_root(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             package = Path(temp) / "01_输出款_第01集"
-            (package / "01_人物图片").mkdir(parents=True)
-            scenes = package / "02_场景图片"
-            scenes.mkdir()
-            scene = scenes / "场景_客厅_餐桌与沙发_第01集_00分02.0秒.png"
+            package.mkdir()
+            scene = package / "场景_客厅_餐桌与沙发_第01集_00分02.0秒.png"
             Image.effect_noise((256, 256), 64).convert("RGB").save(scene)
             paragraphs = [
                 "家人逼我带娃｜第01集｜输出款",
@@ -360,16 +360,33 @@ class RuntimeContractTests(unittest.TestCase):
                     f"使用图片：无。场景图：{scene.name}。",
                 ])
             paragraphs.append("【一键复制结束】")
-            write_minimal_docx(package / "03_第01集剧集脚本.docx", paragraphs)
+            write_minimal_docx(package / "第01集_剧情脚本.docx", paragraphs)
             with patch.object(validator, "check_image", return_value=[]):
                 issues = validator.validate_package(package, None, set(), {}, {}, DEFAULT_SCRIPT_CONTRACT)
-            self.assertFalse(any("脚本" in issue or "镜头" in issue for issue in issues), issues)
+            self.assertEqual(issues, [])
+            audit = {"person_images": [], "scene_images": [{
+                "file": scene.name, "scene_empty": False, "environment_clear": True,
+                "manual_review": "pass", "clarity": "pass", "ocr_status": "complete",
+                "ocr_engine": "test", "ocr_languages": ["zh-Hans"], "ocr_text": [], "text_free": True,
+            }]}
+            def validate():
+                with patch.object(validator, "check_image", return_value=[]):
+                    return validator.validate_package(package, {"episode": "e001", "image_audit": audit}, set(), {}, {})
+            self.assertTrue(any("仅参考环境" in issue for issue in validate()))
+            paragraphs.insert(6, "场景图仅参考环境，忽略图中人物，角色以独立人物图为准。")
+            write_minimal_docx(package / "第01集_剧情脚本.docx", paragraphs)
+            self.assertEqual(validate(), [])
+            (package / "笔记.txt").write_text("extra", encoding="utf-8")
+            self.assertTrue(any("笔记.txt" in issue for issue in validate()))
+            (package / "旧图片").mkdir()
+            self.assertTrue(any("旧图片" in issue for issue in validate()))
+            (package / "场景_客厅_沙发_第01集_01分00.0秒.png").symlink_to(scene)
+            self.assertTrue(any("01分00.0秒" in issue for issue in validate()))
 
     def test_markdown_script_cannot_pass_the_word_delivery_gate(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             package = Path(temp) / "01_输出款_第01集"
-            (package / "01_人物图片").mkdir(parents=True)
-            (package / "02_场景图片").mkdir()
+            package.mkdir(parents=True)
             (package / "03_脚本").mkdir()
             (package / "03_脚本" / "Seedance_一键复制.md").write_text("旧脚本", encoding="utf-8")
             issues = validator.validate_package(package, None, set(), {}, {}, DEFAULT_SCRIPT_CONTRACT)

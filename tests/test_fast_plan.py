@@ -171,9 +171,8 @@ class FastPlanTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "release"
             package = root / "01_输出款_第01集"
-            (package / "01_人物图片").mkdir(parents=True)
-            (package / "02_场景图片").mkdir()
-            (package / "03_第01集剧集脚本.docx").write_text("script", encoding="utf-8")
+            package.mkdir(parents=True)
+            (package / "第01集_剧情脚本.docx").write_text("script", encoding="utf-8")
             first = compute(root)["fingerprint"]
             (package / ".DS_Store").write_bytes(b"finder noise")
             second = compute(root)["fingerprint"]

@@ -55,16 +55,13 @@ def validate_visible_delivery_root(output: Path, expected_packages: set[str]) ->
     return issues
 
 
-def validate_image_directory(path: Path) -> list[str]:
-    """Image folders may contain only direct image files and Finder metadata."""
-    if not path.is_dir():
-        return [f"图片目录不存在:{path.name}"]
-    issues: list[str] = []
-    allowed = {".png", ".jpg", ".jpeg", ".webp"}
-    for item in path.iterdir():
-        if item.name == ".DS_Store":
-            continue
-        if item.is_symlink() or not item.is_file() or item.suffix.lower() not in allowed:
-            issues.append(f"图片目录只允许图片文件:{path.name}/{item.name}")
-    return issues
-
+def flat_package_issues(package: Path, expected_files: set[str]) -> list[str]:
+    """Only registered, regular files directly inside this episode are deliverable."""
+    if package.is_symlink() or not package.is_dir():
+        return [f"单集目录无效:{package.name}"]
+    items = [p for p in package.iterdir() if p.name != '.DS_Store' or p.is_symlink() or not p.is_file()]
+    invalid = {p.name for p in items if p.is_symlink() or not p.is_file()}
+    invalid.update(expected_files.symmetric_difference(p.name for p in items))
+    if invalid:
+        return [f"单集文件夹必须只含平铺的人物图、场景图和Word脚本，检查:{', '.join(sorted(invalid))}"]
+    return []
