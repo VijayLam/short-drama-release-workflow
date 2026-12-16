@@ -478,4 +478,3 @@ class RuntimeContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
