@@ -319,7 +319,7 @@ description: "处理用户给出的任意本地短剧目录，逐集平铺交付
 修改 Skill 后必须按以下顺序完成：
 
 1. 在 Skill 仓库运行结构校验、Python 编译和最小 manifest/validator smoke test；
-2. 同步到 `/Users/vinc/.codex/skills/short-drama-release-workflow/` 和共享补充入口；
+2. 如需本机启用，将 Skill 文件同步到当前 Codex 用户的 Skills 目录；
 3. 验证 Skill 文件可发现、frontmatter 可解析、脚本可执行；
 4. 仅在用户明确要求时提交并推送 GitHub；
 5. 回读远端分支和提交，确认推送的是 Skill 文件，不包含视频、截图、缓存、注册表或凭证。
